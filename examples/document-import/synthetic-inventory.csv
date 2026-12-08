@@ -1,0 +1,3 @@
+id,name,type,ip,model,quantity
+001,Demo Switch,switch,192.0.2.1,Synthetic-SW,1
+002,Demo Camera,camera,192.0.2.2,Synthetic-CAM,5

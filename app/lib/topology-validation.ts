@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { GovernanceError, GovernanceSchema, hasGovernance, requireValidGovernance } from "./equipment-governance.ts";
 
 import type { Device, Project } from "./topology-types";
 
@@ -46,6 +47,7 @@ const StoredGroupSchema = z.object({
 }).strict();
 
 const StoredProjectSchema = z.object({
+  governance: GovernanceSchema.optional(),
   devices: z.array(StoredDeviceSchema).max(5_000),
   links: z.array(StoredLinkSchema).max(20_000),
   groups: z.array(StoredGroupSchema).max(1_000),
@@ -78,7 +80,9 @@ export function containsProjectCredentials(value: unknown) {
   );
 }
 
-export function validateProject(value: unknown): Project {
+export function validateProject(value: unknown, options?: { allowGovernance?: boolean }): Project {
+  if (hasGovernance(value) && !options?.allowGovernance) throw new GovernanceError("EAM_PROFILE_UNSUPPORTED");
+  if (value && typeof value === "object" && Object.hasOwn(value, "governance")) requireValidGovernance(value as Project);
   if (containsProjectCredentials(value)) {
     throw new Error("Invalid project: device credentials must use the credentials API and cannot be stored in project JSON.");
   }
@@ -115,11 +119,13 @@ export function validateProject(value: unknown): Project {
     }
   }
 
-  return project;
+  return requireValidGovernance(project);
 }
 
 export function stripProjectCredentials(project: Project): Project {
+  requireValidGovernance(project);
   return {
+    ...(Object.hasOwn(project, "governance") ? { governance: structuredClone(project.governance) } : {}),
     devices: project.devices.map((device) => {
       const safeDevice = { ...(device as Device & {
         username?: unknown;
@@ -136,6 +142,6 @@ export function stripProjectCredentials(project: Project): Project {
   };
 }
 
-export function sanitizeProject(project: Project): Project {
-  return validateProject(stripProjectCredentials(project));
+export function sanitizeProject(project: Project, options?: { allowGovernance?: boolean }): Project {
+  return validateProject(stripProjectCredentials(project), options);
 }

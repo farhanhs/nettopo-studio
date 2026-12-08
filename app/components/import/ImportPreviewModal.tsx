@@ -20,6 +20,8 @@ type ImportPreviewModalProps = {
   onExcludeMissing: (id: string) => void;
   onCancel: () => void;
   onConfirm: () => void;
+  replacementLoss?: { records: number; events: number };
+  resultBlocked?: boolean;
 };
 
 type ImportTab = "summary" | "devices" | "links" | "missing" | "credentials";
@@ -43,15 +45,19 @@ export function ImportPreviewModal({
   onExcludeMissing,
   onCancel,
   onConfirm,
+  replacementLoss,
+  resultBlocked,
 }: ImportPreviewModalProps) {
   const [tab, setTab] = useState<ImportTab>("summary");
-  const needsWarningAck = plan.summary.missingWarnings > 0;
-  const canConfirm = plan.canApply && (!needsWarningAck || warningAcknowledged) && !busy;
+  const needsWarningAck = plan.summary.missingWarnings > 0 || plan.issues.some((issue) => issue.severity === "warning");
+  const canConfirm = plan.canApply && !resultBlocked && (!needsWarningAck || warningAcknowledged) && !busy;
   const sortedMissing = [...plan.missingInfo].sort((left, right) => severityRank(left) - severityRank(right) || left.id.localeCompare(right.id));
 
   return (
     <>
       <ImportSummary plan={plan} />
+      {plan.project.governance && <p>來源包含 {plan.project.governance.records.length} 筆治理、{plan.project.governance.events.length} 筆本機歷史（未認證）。</p>}
+      {resultBlocked && plan.canApply && <p role="alert">合併結果或目標不合規／超過容量，請重新預覽。</p>}
 
       <div className="import-preview-tabs">
         <button className={tab === "summary" ? "active" : ""} type="button" onClick={() => setTab("summary")}>摘要</button>
@@ -99,7 +105,7 @@ export function ImportPreviewModal({
       <div className="import-options">
         <label>
           匯入策略
-          <select value={strategy} onChange={(event) => onStrategyChange(event.target.value as ImportStrategy)}>
+          <select aria-label="匯入策略" value={strategy} onChange={(event) => onStrategyChange(event.target.value as ImportStrategy)}>
             <option value="new">建立新拓樸</option>
             <option value="merge">合併到目前拓樸</option>
             <option value="replace">取代目前拓樸</option>
@@ -107,11 +113,11 @@ export function ImportPreviewModal({
         </label>
         {strategy === "new" && <label>
           新拓樸名稱
-          <input value={importName} onChange={(event) => onNameChange(event.target.value)} />
+          <input aria-label="新拓樸名稱" value={importName} onChange={(event) => onNameChange(event.target.value)} />
         </label>}
       </div>
 
-      {strategy === "replace" && <p className="replace-warning">取代會覆蓋目前拓樸的設備、連線與群組。確認前不會寫入。</p>}
+      {strategy === "replace" && <p className="replace-warning">取代會覆蓋目前拓樸的設備、連線與群組，移除 {replacementLoss?.records ?? 0} 筆治理與 {replacementLoss?.events ?? 0} 筆歷史。可先下載完整 JSON 備份；確認前不會寫入。</p>}
 
       {needsWarningAck && (
         <label className="check-row import-warning-ack">

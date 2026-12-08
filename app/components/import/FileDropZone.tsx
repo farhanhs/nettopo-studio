@@ -26,7 +26,7 @@ export function FileDropZone({ busy, onFiles }: FileDropZoneProps) {
       }}
     >
       <strong>拖放或選擇拓樸資料</strong>
-      <p>支援 .txt、.md、.csv；CSV bundle 第一階段請同時選取五份 CSV，drag 與 input 會走同一套預覽流程。</p>
+      <p>JSON 備份、文字文件（.txt／.md）或 CSV 組合。CSV Bundle v2 必須正好五檔；不接受 ZIP 匯入。</p>
       <input
         type="file"
         accept=".txt,.md,.csv,.json,text/plain,text/markdown,text/csv,application/json"

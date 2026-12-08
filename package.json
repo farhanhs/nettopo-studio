@@ -35,6 +35,7 @@
     "dom-to-image-more": "^3.10.2",
     "drizzle-orm": "0.45.2",
     "elkjs": "0.11.1",
+    "exceljs-hardened": "5.1.1",
     "fflate": "^0.8.3",
     "next": "16.2.6",
     "papaparse": "^5.5.4",
@@ -42,6 +43,7 @@
     "react": "19.2.6",
     "react-dom": "19.2.6",
     "react-resizable-panels": "4.9.0",
+    "saxes": "5.0.1",
     "zod": "^4.4.3",
     "zustand": "^5.0.14"
   },

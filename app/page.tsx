@@ -23,7 +23,10 @@ import { Group as PanelGroup, Panel, Separator as PanelResizeHandle } from "reac
 import { type FormEvent, type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { FileDropZone } from "./components/import/FileDropZone";
 import { ImportPreviewModal } from "./components/import/ImportPreviewModal";
+import { DocumentImportEditor, type DocumentImportBridge } from "./components/import/DocumentImportEditor";
 import { TrustedNetworkReader } from "./components/topology/TrustedNetworkReader";
+import { EquipmentGovernanceInspector, LIFECYCLE_LABELS } from "./components/EquipmentGovernanceInspector";
+import { GovernanceError, hasGovernance, LIFECYCLE_STATUSES, projectSnapshot } from "./lib/equipment-governance";
 import { upcastProject } from "./lib/trusted-network-model";
 import {
   LAYOUT_DESCRIPTIONS,
@@ -37,15 +40,17 @@ import {
   TOPOLOGY_NODE_HEIGHT as NODE_HEIGHT,
   TOPOLOGY_NODE_WIDTH as NODE_WIDTH,
 } from "./lib/topology-routing";
-import { useTopologyStore } from "./lib/topology-store";
+import { useTopologyStore, type GovernanceConfirmation } from "./lib/topology-store";
 import { deleteTopologyGroupKeepMembers, editTopologyGroup, type GroupOperationResult } from "./lib/topology-group-operations";
 import { validateProject } from "./lib/topology-validation";
 import { measureTopologyPrint, prepareTopologyPrint, type PrintOrientation } from "./lib/topology-print";
 import {
   buildImportPlan,
+  ProjectSchema,
   buildImportPlanFromFileDescriptors,
   applyImportPlanExclusions,
-  materializeImport,
+  prepareImportOperation,
+  governanceOmission,
   projectExportToJson,
   projectToCsvBundleZip,
   type ImportPlan,
@@ -673,6 +678,9 @@ function TopologyApp() {
     saving,
     localEditing,
     writeError,
+    unavailableTopologies,
+    commitGovernance,
+    removeGovernedDevice,
     devUserEmail,
     initialize,
     setDevUserEmail,
@@ -693,7 +701,16 @@ function TopologyApp() {
   const [panelLayout, setPanelLayout] = useState<Record<string, number>>(DEFAULT_PANEL_LAYOUT);
   const [panelLayoutReady, setPanelLayoutReady] = useState(false);
   const [tab, setTab] = useState<"devices" | "links" | "groups">("devices");
-  const [selection, setSelection] = useState<Selection>();
+  const [selection, setSelectionState] = useState<Selection>();
+  const governanceGuard = useRef<() => boolean>(() => true);
+  const registerGovernanceGuard = useCallback((guard: () => boolean) => {
+    governanceGuard.current = guard;
+    return () => { if (governanceGuard.current === guard) governanceGuard.current = () => true; };
+  }, []);
+  const setSelection = useCallback((next: Selection | undefined) => {
+    if (governanceGuard.current()) setSelectionState(next);
+  }, []);
+  const [lifecycleFilter, setLifecycleFilter] = useState("all");
   const readerScopeKey = JSON.stringify([activeCustomerId, activeTopologyId, currentUser?.id, currentUser?.role, currentUser?.siteIds, devUserEmail]);
   const [readerScope, setReaderScope] = useState<string>();
   const readerActive = ready && readerScope === readerScopeKey;
@@ -701,7 +718,7 @@ function TopologyApp() {
   const [readerDenied, setReaderDenied] = useState(false);
   const readerProject = useMemo(() => {
     if (!readerActive || readerPermit !== readerScopeKey) return null;
-    try { return upcastProject(structuredClone(project)); } catch { return null; }
+    try { return upcastProject(structuredClone({ devices: project.devices, links: project.links, groups: project.groups })); } catch { return null; }
   }, [readerActive, readerPermit, readerScopeKey, project]);
   const [showDeviceForm, setShowDeviceForm] = useState(false);
   const [showLinkForm, setShowLinkForm] = useState(false);
@@ -716,9 +733,29 @@ function TopologyApp() {
   const [showPrint, setShowPrint] = useState(false);
   const [printOrientation, setPrintOrientation] = useState<PrintOrientation>("landscape");
   const [printScale, setPrintScale] = useState(1);
-  const [importPlan, setImportPlan] = useState<ImportPlan>();
+  const [importPlan, updateImportPlan] = useState<ImportPlan>();
+  const [importTarget, setImportTarget] = useState<{ project: Project; topologyId: string; customerId: string; name: string }>();
+  const setImportPlan = useCallback((plan: ImportPlan | undefined) => {
+    if (!plan) setImportTarget(undefined);
+    else setImportTarget(previous => {
+      if (previous) return previous;
+      const state = useTopologyStore.getState();
+      const row = state.topologies.find(item => item.id === state.activeTopologyId);
+      return row && state.activeCustomerId ? { project: structuredClone(state.project), topologyId: row.id, customerId: state.activeCustomerId, name: row.name } : undefined;
+    });
+    updateImportPlan(plan);
+  }, []);
+  const [importMode, setImportMode] = useState<"standard" | "document">("standard");
+  const documentImportBridge = useRef<DocumentImportBridge | undefined>(undefined);
+  const importGeneration = useRef(0);
+  const importApplying = useRef(false);
   const [importStrategy, setImportStrategy] = useState<ImportStrategy>("new");
   const [importName, setImportName] = useState("匯入拓樸");
+  const importPreview = useMemo(() => {
+    if (!importTarget || !importPlan?.canApply) return undefined;
+    try { return prepareImportOperation(importTarget.project, importPlan, importStrategy, { ...importTarget, name: importStrategy === "new" ? importName.trim() : importTarget.name }); }
+    catch { return undefined; }
+  }, [importTarget, importPlan, importStrategy, importName]);
   const [importBusy, setImportBusy] = useState(false);
   const [warningAcknowledged, setWarningAcknowledged] = useState(false);
   const [credentialExportNotice, setCredentialExportNotice] = useState("");
@@ -885,7 +922,7 @@ function TopologyApp() {
   const canCreateWithSelectedSite = availableSites.length > 0;
   const canSubmitSiteScopedCreate = canCreateWithSelectedSite || canUseUnspecifiedSite;
   const canCreateRecords = permissions.canCreate;
-  const canWriteActiveTopology = (localEditing && !USE_SERVER_STORAGE) || canWriteTopology(currentUser, activeTopology);
+  const canWriteActiveTopology = Boolean(activeTopologyId) && ((localEditing && !USE_SERVER_STORAGE) || canWriteTopology(currentUser, activeTopology));
   const canManageGroups = LOCAL_BETA_BUILD && canWriteActiveTopology;
   const actionGroup = groupAction && groupAction.topologyId === activeTopologyId
     ? project.groups.find(group => group.id === groupAction.id) : undefined;
@@ -1049,7 +1086,8 @@ function TopologyApp() {
       x: 80 + (project.devices.length % 4) * 240,
       y: 100 + Math.floor(project.devices.length / 4) * 170,
     };
-    setProject((current) => ({ ...current, devices: [...current.devices, addition] }));
+    await setProject((current) => ({ ...current, devices: [...current.devices, addition] }));
+    if (useTopologyStore.getState().writeError) return;
     setSelection({ kind: "device", id: addition.id });
     setShowDeviceForm(false);
     try {
@@ -1061,7 +1099,7 @@ function TopologyApp() {
     setNotice(`已新增數量型節點：${name} x${quantity}`);
   }
 
-  function addLink(data: FormData) {
+  async function addLink(data: FormData) {
     if (!canWriteActiveTopology) {
       setNotice("目前身分沒有編輯此拓樸的權限");
       return;
@@ -1081,13 +1119,14 @@ function TopologyApp() {
       setNotice(error);
       return;
     }
-    setProject((current) => ({ ...current, links: [...current.links, link] }));
+    await setProject((current) => ({ ...current, links: [...current.links, link] }));
+    if (useTopologyStore.getState().writeError) return;
     setSelection({ kind: "link", id: link.id });
     setShowLinkForm(false);
     setNotice("連線已建立");
   }
 
-  function addGroup(data: FormData) {
+  async function addGroup(data: FormData) {
     if (!canWriteActiveTopology) {
       setNotice("目前身分沒有編輯此拓樸的權限");
       return;
@@ -1099,7 +1138,8 @@ function TopologyApp() {
       color: clean(data.get("color")) || "#526cf5",
       collapsed: false,
     };
-    setProject((current) => ({ ...current, groups: [...current.groups, group] }));
+    await setProject((current) => ({ ...current, groups: [...current.groups, group] }));
+    if (useTopologyStore.getState().writeError) return;
     setShowGroupForm(false);
     setNotice("容器已建立，可在設備資料中指定");
   }
@@ -1124,12 +1164,12 @@ function TopologyApp() {
     try {
       const preview = transform(project);
       if (preview.status !== "changed") { setGroupError("容器已不存在，資料未變更。"); return; }
-      validateProject(preview.project);
+      validateProject(preview.project, { allowGovernance: LOCAL_BETA_BUILD && !USE_SERVER_STORAGE });
     } catch { setGroupError("請確認容器名稱、分類與識別色。"); return; }
     groupBusyRef.current = true;
     setGroupBusy(true);
     setGroupError("");
-    // setProject is enqueue-only. Observe the existing commit-before-publish boundary, not optimistic UI state.
+    // Observe the committed snapshot, not the form draft or an optimistic UI update.
     const committed = await new Promise<boolean>(resolve => {
       let expected: Project | undefined;
       const unsubscribe = useTopologyStore.subscribe(state => {
@@ -1139,16 +1179,16 @@ function TopologyApp() {
         resolve(!state.writeError && expected !== undefined && JSON.stringify(saved) === JSON.stringify(expected));
       });
       try {
-        setProject(current => {
+        void setProject(current => {
           const state = useTopologyStore.getState();
           const topology = state.topologies.find(candidate => candidate.id === topologyId);
           const writable = (state.localEditing && !USE_SERVER_STORAGE) || canWriteTopology(state.currentUser, topology);
           if (!LOCAL_BETA_BUILD || !writable || state.activeTopologyId !== topologyId) throw new Error("Group write unavailable");
           const result = transform(current);
           if (result.status !== "changed") throw new Error("Group no longer exists");
-          expected = validateProject(result.project);
+          expected = validateProject(result.project, { allowGovernance: LOCAL_BETA_BUILD && !USE_SERVER_STORAGE });
           return expected;
-        });
+        }).catch(() => { unsubscribe(); resolve(false); });
         if (!useTopologyStore.getState().saving) { unsubscribe(); resolve(false); }
       } catch { unsubscribe(); resolve(false); }
     });
@@ -1190,11 +1230,18 @@ function TopologyApp() {
     setNotice("正在整理拓樸...");
     const resolvedMode = resolveLayoutMode(project, layoutMode);
     const modeLabel = LAYOUT_LABELS[resolvedMode];
-    setProject(await layoutByMode(project, layoutMode));
+    const before = projectSnapshot(project);
+    const laidOut = await layoutByMode(project, layoutMode);
+    await setProject(current => {
+      if (projectSnapshot(current) !== before) throw new GovernanceError("EAM_STALE_PREVIEW");
+      return laidOut;
+    });
+    if (useTopologyStore.getState().writeError) return;
     setNotice(`${modeLabel} 整理完成。${LAYOUT_DESCRIPTIONS[resolvedMode]} 已分散共用端點與平行連線位置。`);
   }
 
   async function addCustomer(data: FormData) {
+    if (!governanceGuard.current()) return;
     const name = clean(data.get("name"));
     if (!name) {
       setNotice("請輸入客戶名稱");
@@ -1207,6 +1254,7 @@ function TopologyApp() {
   }
 
   async function addTopology(data: FormData) {
+    if (!governanceGuard.current()) return;
     const name = clean(data.get("name")) || "新拓樸";
     const copyCurrent = clean(data.get("copyCurrent")) === "on";
     const selectedSiteId = clean(data.get("siteId")) || undefined;
@@ -1214,7 +1262,9 @@ function TopologyApp() {
       setNotice(USE_SERVER_STORAGE ? "目前帳號沒有可建立拓樸的站點。" : "站點資料尚未載入完成，請稍後再試。");
       return;
     }
-    await createTopology(name, copyCurrent, selectedSiteId);
+    const confirmation = copyCurrent && activeTopology ? confirmGovernanceLoss([activeTopology], "copy") : undefined;
+    if (confirmation === false) return;
+    await createTopology(name, copyCurrent, selectedSiteId, confirmation);
     setSelection(undefined);
     setShowTopologyForm(false);
     setNotice(`已建立拓樸：${name}`);
@@ -1222,6 +1272,8 @@ function TopologyApp() {
 
   async function prepareImport(files: FileList | File[] | null) {
     if (!files?.length) return;
+    const generation = ++importGeneration.current;
+    setImportPlan(undefined);
     setImportBusy(true);
     setWarningAcknowledged(false);
     try {
@@ -1246,21 +1298,28 @@ function TopologyApp() {
         text: await file.text(),
       })));
       const plan = buildImportPlan(sources);
+      if (generation !== importGeneration.current) return;
       setImportPlan(plan);
       setImportName(plan.suggestedName);
       setNotice(plan.canApply ? "Import preview is ready. Nothing is written until confirmation." : "Import preview is blocked. Fix or exclude blocking items before writing.");
     } finally {
-      setImportBusy(false);
+      if (generation === importGeneration.current) setImportBusy(false);
     }
   }
 
   async function confirmImport() {
+    if (!governanceGuard.current()) return;
+    if (importApplying.current) return;
+    if (importMode === "document" && (!importPlan || !documentImportBridge.current?.canApply(importPlan, warningAcknowledged))) {
+      setNotice("來源或欄位對照已變更，請重新產生預覽並確認警告。");
+      return;
+    }
     const blockingIssues = importPlan?.issues.some((issue) => issue.blocking === true || issue.severity === "error") ?? false;
     if (!importPlan || !importPlan.canApply || blockingIssues || importPlan.summary.missingBlocking > 0) {
       setNotice("Import plan is blocked. Re-open preview and resolve blocking items before writing.");
       return;
     }
-    if (importPlan.summary.missingWarnings > 0 && !warningAcknowledged) {
+    if ((importPlan.summary.missingWarnings > 0 || importPlan.issues.some((issue) => issue.severity === "warning")) && !warningAcknowledged) {
       setNotice("Warning items require acknowledgement before import.");
       return;
     }
@@ -1272,25 +1331,38 @@ function TopologyApp() {
       setNotice("目前角色沒有修改此拓樸的權限。");
       return;
     }
+    if (!["new", "merge", "replace"].includes(importStrategy) || (importStrategy === "new" && !importName.trim())) {
+      setNotice("請確認匯入策略與拓樸名稱。");
+      return;
+    }
+    if (!importPreview || !importTarget) { setNotice("匯入結果不合規或超過容量，請修正後重新預覽。"); return; }
+    if (importStrategy === "replace" && !window.confirm(`將取代「${importTarget.name}」的全部設備、連線與群組，並移除 ${governanceOmission(importTarget.project).records} 筆治理與 ${governanceOmission(importTarget.project).events} 筆歷史。來源將成為完整新快照。確認取代？`)) return;
 
+    importApplying.current = true;
     setImportBusy(true);
     try {
-      const imported = materializeImport(project, importPlan, importStrategy);
-      await importProject(imported, importStrategy, importName, activeTopology?.siteId);
+      ProjectSchema.parse(importPlan.project);
+      await importProject(importPreview.project, importStrategy, importPreview.name, activeTopology?.siteId, {
+        operation: importPreview, warningAcknowledged,
+        replaceSnapshot: importStrategy === "replace" ? importPreview.before : undefined,
+      });
       setSelection(undefined);
       setShowTransfer(undefined);
       setImportPlan(undefined);
       setImportStrategy("new");
       setWarningAcknowledged(false);
+      documentImportBridge.current = undefined;
       setNotice(`匯入完成：${importPlan.summary.devices} 個設備、${importPlan.summary.links} 條連線、${importPlan.summary.groups} 個群組。`);
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : "匯入失敗。");
+    } catch {
+      setNotice("匯入尚未完成。儲存失敗可重試；若目標已變更，請重新選檔預覽。原資料不會被過期預覽覆蓋。");
     } finally {
+      importApplying.current = false;
       setImportBusy(false);
     }
   }
 
   function excludeImportDevice(deviceId: string) {
+    if (importMode === "document") { documentImportBridge.current?.exclude(deviceId); return; }
     if (!importPlan) return;
     const affectedLinks = importPlan.project.links.filter((link) => link.from === deviceId || link.to === deviceId).length;
     const affectedCredentials = importPlan.maskedCredentials.filter((credential) => credential.projectDeviceId === deviceId).length;
@@ -1305,6 +1377,11 @@ function TopologyApp() {
 
   function excludeMissingInfo(id: string) {
     if (!importPlan) return;
+    if (importMode === "document") {
+      const item = importPlan.missingInfo.find((item) => item.id === id);
+      if (item?.entityId) documentImportBridge.current?.exclude(item.entityId);
+      return;
+    }
     const ok = window.confirm("Exclude this blocking item and re-run validation?");
     if (!ok) return;
     const nextPlan = applyImportPlanExclusions(importPlan, { missingInfoIds: [id] });
@@ -1318,10 +1395,10 @@ function TopologyApp() {
       setNotice("Internal Pilot 預設禁用完整匯出，請使用安全分享版。");
       return;
     }
-    if (!safe && !window.confirm("Full JSON keeps network and management location data, but never exports plaintext credentials. Continue?")) return;
+    if (!safe && !window.confirm("下載目前拓樸的完整 JSON？\n\n包含設備、連線、群組、座標、IP、MAC、管理網址、實體位置，以及設備治理、個資與歷史（如有）。有治理的 JSON v2 需支援 EAM 的版本還原。\n不含帳密、其他客戶或拓樸、瀏覽器設定。請只交給可信任的接收者。")) return;
     const name = (activeTopology?.name || "topology").replace(/[\\/:*?"<>|]+/g, "-");
     downloadText(
-      `${name}${safe ? "-safe" : ""}.json`,
+      `${name}${safe ? "-safe" : hasGovernance(project) ? "-eam-v2" : ""}.json`,
       projectExportToJson(project, { safe, topologyName: activeTopology?.name }),
       "application/json;charset=utf-8",
     );
@@ -1355,11 +1432,13 @@ function TopologyApp() {
   }
 
   async function exportCsvBundle(safe: boolean) {
+    const omitted = governanceOmission(project);
+    if (hasGovernance(project) && !window.confirm(`CSV 五檔不含設備治理／歷史：將省略 ${omitted.records} 筆治理與 ${omitted.events} 筆歷史。完整備份請選完整 JSON。仍要匯出？`)) return;
     if (!safe && !canUseFullExport) {
       setNotice("Internal Pilot 預設禁用完整 CSV，請使用安全 CSV。");
       return;
     }
-    if (!safe && !window.confirm("Full CSV bundle keeps IP, MAC, location and URL, but never exports plaintext credentials. Continue?")) return;
+    if (!safe && !window.confirm("下載目前拓樸的完整 CSV 組合？\n\n會保留 IP、MAC、管理網址與實體位置，但不包含明文帳密，也不是所有客戶與拓樸的整庫備份。請確認接收對象可查看這些資料。")) return;
     setImportBusy(true);
     try {
       const credentialResult = await readMaskedCredentialsForExport();
@@ -1371,6 +1450,7 @@ function TopologyApp() {
       const name = (activeTopology?.name || "topology").replace(/[\/:*?"<>|]+/g, "-");
       const zip = await projectToCsvBundleZip(project, {
         safe,
+        governanceOmissionSnapshot: hasGovernance(project) ? projectSnapshot(project) : undefined,
         maskedCredentials: credentialResult.denied ? [] : credentialResult.credentials,
       });
       downloadBinary(`${name}-topology-csv-bundle.zip`, zip, "application/zip");
@@ -1406,9 +1486,21 @@ function TopologyApp() {
     setNotice(`拓樸已改名為：${name}`);
   }
 
+  function confirmGovernanceLoss(rows: TopologyRecord[], mode: "copy" | "delete"): GovernanceConfirmation | false | undefined {
+    if (!rows.some(row => hasGovernance(row.project))) return undefined;
+    const records = rows.reduce((sum, row) => sum + (row.project.governance?.records.length ?? 0), 0);
+    const events = rows.reduce((sum, row) => sum + (row.project.governance?.events.length ?? 0), 0);
+    if (!window.confirm(mode === "copy"
+      ? `只複製拓樸，不複製治理與歷史。\n省略 ${records} 筆治理及 ${events} 筆異動，原件保留。\n此工程候選尚未開放完整 JSON 交接。繼續？`
+      : `永久移除 ${rows.reduce((sum, row) => sum + row.project.devices.length, 0)} 個設備、${rows.reduce((sum, row) => sum + row.project.links.length, 0)} 條連線、${records} 筆治理及 ${events} 筆異動。\n此工程候選尚未開放完整 JSON 備份。確定刪除？`)) return false;
+    return { snapshots: Object.fromEntries(rows.map(row => [row.id, projectSnapshot(row.project)])) };
+  }
   async function duplicateActiveCustomer() {
     if (!activeCustomerId || !activeCustomer) return;
-    await duplicateCustomer(activeCustomerId);
+    if (!governanceGuard.current()) return;
+    const confirmation = confirmGovernanceLoss(topologies.filter(row => row.customerId === activeCustomerId), "copy");
+    if (confirmation === false) return;
+    try { await duplicateCustomer(activeCustomerId, confirmation); } catch { setNotice("複製未完成，請重新確認；原資料保留。"); return; }
     setSelection(undefined);
     setCustomerAction(undefined);
     setNotice(`已複製客戶：${activeCustomer.name}`);
@@ -1416,7 +1508,10 @@ function TopologyApp() {
 
   async function duplicateActiveTopology() {
     if (!activeTopologyId || !activeTopology) return;
-    await duplicateTopology(activeTopologyId);
+    if (!governanceGuard.current()) return;
+    const confirmation = confirmGovernanceLoss([activeTopology], "copy");
+    if (confirmation === false) return;
+    try { await duplicateTopology(activeTopologyId, confirmation); } catch { setNotice("複製未完成，請重新確認；原資料保留。"); return; }
     setSelection(undefined);
     setTopologyAction(undefined);
     setNotice(`已複製拓樸：${activeTopology.name}`);
@@ -1425,7 +1520,10 @@ function TopologyApp() {
   async function deleteActiveCustomer() {
     if (!activeCustomerId || !activeCustomer) return;
     const name = activeCustomer.name;
-    await deleteCustomer(activeCustomerId);
+    if (!governanceGuard.current()) return;
+    const confirmation = confirmGovernanceLoss(topologies.filter(row => row.customerId === activeCustomerId), "delete");
+    if (confirmation === false) return;
+    try { await deleteCustomer(activeCustomerId, confirmation); } catch { setNotice("刪除未完成，請重新確認；原資料保留。"); return; }
     setSelection(undefined);
     setCustomerAction(undefined);
     setNotice(`已刪除客戶：${name}`);
@@ -1434,7 +1532,10 @@ function TopologyApp() {
   async function deleteActiveTopology() {
     if (!activeTopologyId || !activeTopology) return;
     const name = activeTopology.name;
-    await deleteTopology(activeTopologyId);
+    if (!governanceGuard.current()) return;
+    const confirmation = confirmGovernanceLoss([activeTopology], "delete");
+    if (confirmation === false) return;
+    try { await deleteTopology(activeTopologyId, confirmation); } catch { setNotice("刪除未完成，請重新確認；原資料保留。"); return; }
     setSelection(undefined);
     setTopologyAction(undefined);
     setNotice(`已刪除拓樸：${name}`);
@@ -1448,7 +1549,7 @@ function TopologyApp() {
     const nextType = (clean(data.get("type")) || "client") as DeviceType;
     const username = USE_SERVER_STORAGE ? clean(data.get("username")) : "";
     const password = USE_SERVER_STORAGE ? clean(data.get("password")) : "";
-    setProject((current) => ({
+    await setProject((current) => ({
       ...current,
       devices: current.devices.map((device) => device.id === id ? {
         ...device,
@@ -1463,6 +1564,7 @@ function TopologyApp() {
         groupId: clean(data.get("groupId")) || undefined,
       } : device),
     }));
+    if (useTopologyStore.getState().writeError) { setNotice("設備未保存；分類與數量需相容，請在設備治理預覽中一併修改。"); return; }
     try {
       if (username || password) await saveDeviceCredential(id, username, password);
     } catch (error) {
@@ -1472,26 +1574,28 @@ function TopologyApp() {
     setNotice("設備資料已更新");
   }
 
-  function toggleGroupCollapsed(groupId: string) {
+  async function toggleGroupCollapsed(groupId: string) {
     const group = effectiveProject.groups.find((candidate) => candidate.id === groupId);
     if (!group) return;
     const collapsed = !group.collapsed;
+    if (collapsed && selectedDevice?.groupId === groupId && !governanceGuard.current()) return;
     const topologyId = activeTopologyId ?? "";
+    if (canWriteActiveTopology) {
+      await setProject((current) => ({
+        ...current,
+        groups: current.groups.map((candidate) => candidate.id === groupId ? { ...candidate, collapsed } : candidate),
+      }));
+      if (useTopologyStore.getState().writeError) return;
+    }
     setGroupCollapseOverrides((current) => ({
       ...current,
       [topologyId]: { ...(current[topologyId] ?? {}), [groupId]: collapsed },
     }));
-    if (canWriteActiveTopology) {
-      setProject((current) => ({
-        ...current,
-        groups: current.groups.map((candidate) => candidate.id === groupId ? { ...candidate, collapsed } : candidate),
-      }));
-    }
     if (collapsed && selectedDevice?.groupId === groupId) setSelection(undefined);
     setNotice(`${group.name} 已${collapsed ? "折疊" : "展開"}${canWriteActiveTopology ? "並儲存狀態" : "（僅套用於目前檢視）"}`);
   }
 
-  function updateLink(id: string, data: FormData) {
+  async function updateLink(id: string, data: FormData) {
     if (!canWriteActiveTopology) {
       setNotice("目前身分沒有編輯此拓樸的權限");
       return;
@@ -1511,28 +1615,39 @@ function TopologyApp() {
       setNotice(error);
       return;
     }
-    setProject((current) => ({
+    await setProject((current) => ({
       ...current,
       links: current.links.map((link) => link.id === id ? next : link),
     }));
+    if (useTopologyStore.getState().writeError) return;
     setNotice("連線資料已更新");
   }
 
-  function removeSelected() {
+  async function removeSelected() {
     if (!canWriteActiveTopology) {
       setNotice("目前身分沒有編輯此拓樸的權限");
       return;
     }
     if (!selection) return;
+    if (!governanceGuard.current()) return;
     if (selection.kind === "device") {
-      setProject((current) => ({
+      if (LOCAL_BETA_BUILD && activeTopologyId) {
+        const records = project.governance?.records.filter(record => record.deviceId === selection.id).length ?? 0;
+        const events = project.governance?.events.filter(event => event.deviceId === selection.id).length ?? 0;
+        const links = project.links.filter(link => link.from === selection.id || link.to === selection.id).length;
+        if (!window.confirm(`永久移除此設備、${links} 條連線、${records} 筆治理及 ${events} 筆異動？\n退役不需要刪除設備。此工程候選尚未開放完整備份。`)) return;
+        try { await removeGovernedDevice(activeTopologyId, selection.id, { snapshots: { [activeTopologyId]: projectSnapshot(project) } }); }
+        catch { setNotice("設備未刪除，資料已變更或無法保存，請重新確認。"); return; }
+      } else await setProject((current) => ({
         ...current,
         devices: current.devices.filter((device) => device.id !== selection.id),
         links: current.links.filter((link) => link.from !== selection.id && link.to !== selection.id),
       }));
+      if (useTopologyStore.getState().writeError) return;
       setNotice("設備與相關連線已移除");
     } else {
-      setProject((current) => ({ ...current, links: current.links.filter((link) => link.id !== selection.id) }));
+      await setProject((current) => ({ ...current, links: current.links.filter((link) => link.id !== selection.id) }));
+      if (useTopologyStore.getState().writeError) return;
       setNotice("連線已移除");
     }
     setSelection(undefined);
@@ -1554,6 +1669,7 @@ function TopologyApp() {
     <main className="app-shell" data-workspace-mode={readerActive ? "reader" : "editor"}>
       <header className="topbar">
         {localEditing && <div className="development-banner" role="status" data-local-beta="true">本機試用模式｜資料只保存在此瀏覽器設定檔</div>}
+        {unavailableTopologies.length > 0 && <div className="eam-unavailable" role="alert">{unavailableTopologies.length} 份拓樸含此版本無法開啟的治理資料，已隔離，原資料保留。</div>}
         {runtimeCapabilities && runtimeCapabilities.profile === "pilot" && (
           <div className="development-banner pilot-banner">
             INTERNAL PILOT · synthetic test data only · do not enter production credentials
@@ -1576,9 +1692,10 @@ function TopologyApp() {
                 id="customer-select"
                 value={activeCustomerId ?? ""}
                 onChange={(event) => {
+                  if (!governanceGuard.current()) return;
                   leaveReader();
                   void selectCustomer(event.target.value);
-                  setSelection(undefined);
+                  setSelectionState(undefined);
                   setNotice("已切換客戶");
                 }}
                 disabled={!ready || customers.length === 0}
@@ -1600,9 +1717,10 @@ function TopologyApp() {
                 id="topology-select"
                 value={activeTopologyId ?? ""}
                 onChange={(event) => {
+                  if (!governanceGuard.current()) return;
                   leaveReader();
                   void selectTopology(event.target.value);
-                  setSelection(undefined);
+                  setSelectionState(undefined);
                   setNotice("已切換拓樸");
                 }}
                 disabled={!ready || currentTopologies.length === 0}
@@ -1698,8 +1816,9 @@ function TopologyApp() {
             {tab === "devices" && (
               <>
                 <div className="panel-heading"><div><h2>設備清單</h2><p>{project.devices.length} 個節點 · {totalDeviceQuantity} 台設備</p></div>{canWriteActiveTopology && <button className="icon-button" onClick={() => setShowDeviceForm(true)}>+</button>}</div>
+                {LOCAL_BETA_BUILD && <label className="eam-filter">生命週期篩選<select value={lifecycleFilter} onChange={event => setLifecycleFilter(event.target.value)}><option value="all">全部</option>{LIFECYCLE_STATUSES.map(status => <option key={status} value={status}>{LIFECYCLE_LABELS[status]}</option>)}</select></label>}
                 <div className="device-list">
-                  {project.devices.map((device) => (
+                  {project.devices.filter(device => lifecycleFilter === "all" || (project.governance?.records.find(record => record.deviceId === device.id)?.lifecycleStatus ?? "unknown") === lifecycleFilter).map((device) => (
                     <button key={device.id} className={`device-row ${selection?.kind === "device" && selection.id === device.id ? "selected" : ""}`} onClick={() => setSelection({ kind: "device", id: device.id })}>
                       <span className={`device-icon type-${device.type}`}>{TYPE_MAP[device.type].glyph}</span>
                       <span><strong>{device.name}{deviceQuantity(device) > 1 && ` x${deviceQuantity(device)}`}</strong><small>{TYPE_MAP[device.type].label} · {device.ip || "未設定 IP"}</small></span>
@@ -1765,7 +1884,7 @@ function TopologyApp() {
                 {canWriteActiveTopology && <button className="wide-button" onClick={() => setShowGroupForm(true)}>+ 新增容器</button>}
             </>
             )}
-            <div className="local-note">{localEditing ? "本機資料" : "權限模式"}<br /><span>{activeCustomer?.name ?? "未選客戶"} / {activeTopology?.name ?? "未選拓樸"}。{localEditing ? "僅保存在目前瀏覽器設定檔。" : `${activeSite?.name ?? "未指定站點"}。${canWriteActiveTopology ? "目前身分可編輯此拓樸。" : "目前身分僅可讀取此拓樸。"}`}</span></div>
+            <div className="local-note">{localEditing ? "本機工作副本" : "權限模式"}<br /><span>{activeCustomer?.name ?? "未選客戶"} / {activeTopology?.name ?? "未選拓樸"}。{localEditing ? "儲存範圍：目前瀏覽器設定檔。程式更新不包含資料備份。" : `${activeSite?.name ?? "未指定站點"}。${canWriteActiveTopology ? "目前身分可編輯此拓樸。" : "目前身分僅可讀取此拓樸。"}`}</span></div>
           </aside>
         </Panel>
 
@@ -1841,6 +1960,7 @@ function TopologyApp() {
           <aside className="inspector">
             <h2>資訊欄位</h2>
             {selectedDevice && <DeviceInspector key={`device-${selectedDevice.id}`} device={selectedDevice} groups={project.groups} canEdit={canWriteActiveTopology} onSave={(data) => updateDevice(selectedDevice.id, data)} onDelete={removeSelected} />}
+            {LOCAL_BETA_BUILD && selectedDevice && activeTopologyId && <EquipmentGovernanceInspector key={`eam-${activeTopologyId}-${selectedDevice.id}`} project={project} deviceId={selectedDevice.id} topologyId={activeTopologyId} canEdit={canWriteActiveTopology} onCommit={commitGovernance} registerGuard={registerGovernanceGuard} />}
             {selectedLink && <LinkInspector key={`link-${selectedLink.id}`} link={selectedLink} devices={project.devices} canEdit={canWriteActiveTopology} onSave={(data) => updateLink(selectedLink.id, data)} onDelete={removeSelected} />}
             {!selectedDevice && !selectedLink && <div className="inspect-empty">點選畫布、設備清單或連線清單，即可在這裡編輯資料。</div>}
           </aside>
@@ -1855,6 +1975,7 @@ function TopologyApp() {
             if (flowShellRef.current) setPrintScale(measureTopologyPrint(flowShellRef.current, orientation).scale);
           }}><option value="landscape">A4 橫向</option><option value="portrait">A4 直向</option></select></label>
           <div className="print-summary">完整拓樸 · 單頁<br />縮放 {Math.round(printScale * 100)}%</div>
+          <p className="secret-warning full">PDF 為閱讀圖面，非可還原的拓樸資料；圖面可能包含管理資訊。</p>
           {printScale < 0.75 && <p className="secret-warning full" role="status">圖面較大，單頁文字可能偏小。</p>}
           <div className="form-actions full"><button type="button" className="secondary" onClick={() => setShowPrint(false)}>取消</button><button type="button" className="primary" onClick={() => void printTopology()}>列印 / 儲存 PDF</button></div>
         </div>
@@ -1934,25 +2055,40 @@ function TopologyApp() {
       </Modal>}
 
       {showTransfer === "import" && <Modal title="匯入拓樸資料" onClose={() => {
+        importGeneration.current++;
+        documentImportBridge.current = undefined;
+        setImportBusy(false);
         setShowTransfer(undefined);
         setImportPlan(undefined);
         setImportStrategy("new");
       }}>
         <div className="transfer-panel">
-          <FileDropZone busy={importBusy} onFiles={(files) => void prepareImport(files)} />
+          <div className="document-import-modes" role="group" aria-label="匯入來源模式">
+            <button type="button" aria-pressed={importMode === "standard"} onClick={() => { importGeneration.current++; documentImportBridge.current = undefined; setImportMode("standard"); setImportPlan(undefined); setWarningAcknowledged(false); setImportBusy(false); }}>標準 JSON / CSV 組合</button>
+            <button type="button" aria-pressed={importMode === "document"} onClick={() => { importGeneration.current++; documentImportBridge.current = undefined; setImportMode("document"); setImportPlan(undefined); setWarningAcknowledged(false); setImportBusy(false); }}>Excel / 來源文件</button>
+          </div>
+          {importMode === "standard" ? <FileDropZone busy={importBusy} onFiles={(files) => void prepareImport(files)} /> : <DocumentImportEditor
+            onInvalidate={() => { documentImportBridge.current = undefined; setImportPlan(undefined); setWarningAcknowledged(false); }}
+            onPrepared={(plan, bridge) => { documentImportBridge.current = bridge; setImportPlan(plan); setImportName(plan.suggestedName); setWarningAcknowledged(false); }}
+          />}
           <div className="new-import-preview">
             {importPlan && <ImportPreviewModal
-              plan={importPlan}
+              plan={importPreview?.plan ?? importPlan}
+              replacementLoss={importTarget ? governanceOmission(importTarget.project) : undefined}
+              resultBlocked={!importPreview}
               strategy={importStrategy}
               importName={importName}
               busy={importBusy}
               warningAcknowledged={warningAcknowledged}
-              onStrategyChange={setImportStrategy}
+              onStrategyChange={strategy => { setImportStrategy(strategy); setWarningAcknowledged(false); }}
               onNameChange={setImportName}
               onWarningAcknowledgedChange={setWarningAcknowledged}
               onExcludeDevice={excludeImportDevice}
               onExcludeMissing={excludeMissingInfo}
               onCancel={() => {
+                importGeneration.current++;
+                documentImportBridge.current = undefined;
+                setImportBusy(false);
                 setShowTransfer(undefined);
                 setImportPlan(undefined);
                 setImportStrategy("new");
@@ -1968,19 +2104,20 @@ function TopologyApp() {
       {showTransfer === "export" && <Modal title="匯出拓樸資料" onClose={() => setShowTransfer(undefined)}>
         <div className="transfer-panel export-options">
           <div>
-            <h3>JSON 完整備份</h3>
-            <p>包含 schemaVersion 與所有設備欄位，適合備份及還原。</p>
+            <h3>目前拓樸 JSON 備份</h3>
+            <p>範圍：目前拓樸的設備、連線、群組、畫布座標與已支援欄位。不含帳密、其他客戶或拓樸、瀏覽器設定；未支援欄位不保證還原。</p>
             <button className="primary" type="button" onClick={() => exportJson(false)} disabled={!canUseFullExport}>下載完整 JSON</button>
             {!canUseFullExport && <p className="credential-export-notice">Internal Pilot 預設禁用完整匯出。</p>}
           </div>
           <div>
             <h3>JSON 安全分享版</h3>
-            <p>自動移除帳密、管理網址、IP、MAC 與設備位置。</p>
+            <p>分享用，非完整備份。IP、MAC、管理網址與設備實體位置已排除，畫布座標仍保留；不含帳密欄位。</p>
             <button className="secondary" type="button" onClick={() => exportJson(true)}>下載安全 JSON</button>
           </div>
           <div>
             <h3>CSV Bundle v2 五檔</h3>
             <p>輸出 devices.csv、links.csv、groups.csv、credentials.masked.csv、missing-info.csv，適合試算表檢查與安全交接。</p>
+            <p>安全 CSV 排除 IP、MAC、管理網址與實體位置；完整 CSV 保留這四欄並需再次確認。兩者皆非整庫備份，不含明文帳密。</p>
             <div className="export-buttons">
               <button className="secondary" type="button" onClick={() => void exportCsvBundle(false)} disabled={!canUseFullExport}>完整 CSV</button>
               <button className="secondary" type="button" onClick={() => void exportCsvBundle(true)}>安全 CSV</button>

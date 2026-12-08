@@ -1,3 +1,5 @@
+import type { GovernanceR1 } from "./equipment-governance.ts";
+
 export type DeviceType =
   | "router"
   | "modem"
@@ -49,7 +51,7 @@ export type Group = {
   collapsed?: boolean;
 };
 
-export type Project = { devices: Device[]; links: Link[]; groups: Group[] };
+export type Project = { devices: Device[]; links: Link[]; groups: Group[]; governance?: GovernanceR1 };
 
 export type RoleCode = "boss" | "site_manager" | "engineer" | "sales_procurement";
 
@@ -150,6 +152,7 @@ export const SAMPLE_PROJECT: Project = {
 
 export function cloneProject(project: Project): Project {
   return {
+    ...(Object.hasOwn(project, "governance") ? { governance: structuredClone(project.governance) } : {}),
     devices: project.devices.map((device) => {
       const safeDevice = { ...(device as Device & {
         username?: unknown;

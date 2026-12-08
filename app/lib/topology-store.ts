@@ -12,6 +12,8 @@ import {
   type UserRecord,
 } from "./topology-types";
 import { containsProjectCredentials, sanitizeProject, stripProjectCredentials } from "./topology-validation";
+import { apply as applyGovernance, assertBackupCapacity, assertExchangeReady, GovernanceError, hasGovernance, projectSnapshot, type GovernanceIntent, type GovernanceOperation, type GovernanceResult } from "./equipment-governance";
+import { assertImportPlan, type ImportOperation } from "./topology-transfer";
 
 const LEGACY_STORAGE_KEY = "nettopo-studio-v1";
 const ACTIVE_CUSTOMER_KEY = "nettopo-active-customer-id";
@@ -21,6 +23,8 @@ const USE_SERVER_STORAGE = process.env.NEXT_PUBLIC_TOPOLOGY_STORAGE === "server"
 const LOCAL_BETA_BUILD = process.env.NEXT_PUBLIC_LOCAL_BETA === "1";
 
 type ProjectUpdater = Project | ((current: Project) => Project);
+export type GovernanceConfirmation = { snapshots: Record<string, string> };
+type LocalCommand = { action: "createCustomer" | "createTopology" | "renameCustomer" | "renameTopology" | "duplicateCustomer" | "duplicateTopology" | "deleteCustomer" | "deleteTopology" | "removeDevice"; id?: string; name?: string; copyCurrent?: boolean; confirmation?: GovernanceConfirmation };
 
 type TopologyStore = {
   customers: CustomerRecord[];
@@ -39,22 +43,26 @@ type TopologyStore = {
   saving: boolean;
   localEditing: boolean;
   writeError?: string;
+  unavailableTopologies: Array<{ id: string; customerId: string }>;
   devUserEmail: string;
   initialize: () => Promise<void>;
   setDevUserEmail: (email: string) => Promise<void>;
-  setProject: (updater: ProjectUpdater) => void;
+  setProject: (updater: ProjectUpdater) => Promise<void>;
+  commitGovernance: (topologyId: string, intent: GovernanceIntent, operation: GovernanceOperation) => Promise<GovernanceResult>;
+  removeGovernedDevice: (topologyId: string, deviceId: string, confirmation: GovernanceConfirmation) => Promise<void>;
   saveDeviceCredential: (projectDeviceId: string, username?: string, secret?: string) => Promise<void>;
   selectCustomer: (customerId: string) => Promise<void>;
   selectTopology: (topologyId: string) => Promise<void>;
   createCustomer: (name: string, siteId?: string) => Promise<void>;
-  createTopology: (name: string, copyCurrent?: boolean, siteId?: string) => Promise<void>;
-  importProject: (project: Project, strategy: "new" | "merge" | "replace", name?: string, siteId?: string) => Promise<void>;
+  createTopology: (name: string, copyCurrent?: boolean, siteId?: string, confirmation?: GovernanceConfirmation) => Promise<void>;
+  importProject: (project: Project, strategy: "new" | "merge" | "replace", name?: string, siteId?: string,
+    confirmation?: { operation: ImportOperation; warningAcknowledged: boolean; replaceSnapshot?: string }) => Promise<void>;
   renameCustomer: (customerId: string, name: string) => Promise<void>;
   renameTopology: (topologyId: string, name: string) => Promise<void>;
-  duplicateCustomer: (customerId: string) => Promise<void>;
-  duplicateTopology: (topologyId: string) => Promise<void>;
-  deleteCustomer: (customerId: string) => Promise<void>;
-  deleteTopology: (topologyId: string) => Promise<void>;
+  duplicateCustomer: (customerId: string, confirmation?: GovernanceConfirmation) => Promise<void>;
+  duplicateTopology: (topologyId: string, confirmation?: GovernanceConfirmation) => Promise<void>;
+  deleteCustomer: (customerId: string, confirmation?: GovernanceConfirmation) => Promise<void>;
+  deleteTopology: (topologyId: string, confirmation?: GovernanceConfirmation) => Promise<void>;
 };
 
 function uid(prefix: string) {
@@ -69,8 +77,10 @@ function safeLegacyProject(value: string | null) {
   if (!value) return undefined;
   try {
     const parsed = JSON.parse(value) as Project;
+    if (hasGovernance(parsed)) throw new GovernanceError("EAM_LEGACY_UNSUPPORTED");
     if (Array.isArray(parsed.devices) && Array.isArray(parsed.links) && Array.isArray(parsed.groups)) return sanitizeProject(parsed);
-  } catch {
+  } catch (error) {
+    if (error instanceof GovernanceError) throw error;
     return undefined;
   }
   return undefined;
@@ -93,7 +103,8 @@ type RepositoryDataset = {
 };
 
 function safeProject(project: Project) {
-  return sanitizeProject(project);
+  if (hasGovernance(project) && (!LOCAL_BETA_BUILD || USE_SERVER_STORAGE)) throw new GovernanceError("EAM_PROFILE_UNSUPPORTED");
+  return sanitizeProject(project, { allowGovernance: LOCAL_BETA_BUILD && !USE_SERVER_STORAGE });
 }
 
 function safeTopology(topology: TopologyRecord): TopologyRecord {
@@ -325,11 +336,18 @@ async function readActiveData() {
   if (!LOCAL_BETA_BUILD) await ensureSeanSpineLeafDemo(activeCustomerId ?? customers[0].id, runtime.demoSeed);
   topologies = await topologyDb.topologies.toArray();
 
-  const sanitizedTopologies = safeTopologies(topologies);
-  const updates = sanitizedTopologies.filter((topology, index) =>
-    containsProjectCredentials(topologies[index]?.project) ||
-    JSON.stringify(topology.project) !== JSON.stringify(topologies[index]?.project),
-  );
+  const unavailableTopologies: Array<{ id: string; customerId: string }> = [];
+  const sanitizedTopologies = topologies.flatMap(topology => {
+    try { return [safeTopology(topology)]; } catch (error) {
+      if (!hasGovernance(topology.project)) throw error;
+      unavailableTopologies.push({ id: topology.id, customerId: topology.customerId });
+      return [];
+    }
+  });
+  const updates = sanitizedTopologies.filter(topology => {
+    const original = topologies.find(row => row.id === topology.id)!;
+    return !hasGovernance(original.project) && containsProjectCredentials(original.project);
+  });
   if (updates.length > 0) {
     await topologyDb.transaction("rw", topologyDb.topologies, async () => {
       for (const topology of updates) {
@@ -341,12 +359,12 @@ async function readActiveData() {
 
   let activeTopology = topologies.find((topology) => topology.id === activeTopologyId);
   if (!activeTopology) activeTopology = sortByUpdatedAt(topologies)[0];
-  activeTopologyId = activeTopology.id;
-  activeCustomerId = activeTopology.customerId;
+  activeTopologyId = activeTopology?.id;
+  activeCustomerId = activeTopology?.customerId;
 
   await topologyDb.meta.bulkPut([
-    { key: "activeCustomerId", value: activeCustomerId },
-    { key: "activeTopologyId", value: activeTopologyId },
+    { key: "activeCustomerId", value: activeCustomerId ?? "" },
+    { key: "activeTopologyId", value: activeTopologyId ?? "" },
   ]);
 
   return {
@@ -355,14 +373,116 @@ async function readActiveData() {
     sites: [],
     currentUser: LOCAL_BETA_BUILD ? undefined : LOCAL_ADMIN_USER,
     localEditing: Boolean(runtime.localEditing),
+    unavailableTopologies,
     permissions: { canCreate: true, canWriteAll: true, canReadAll: true },
     activeCustomerId,
     activeTopologyId,
-    project: safeProject(activeTopology.project),
+    project: safeProject(activeTopology?.project ?? EMPTY_PROJECT),
   };
 }
 
-export const useTopologyStore = create<TopologyStore>((set, get) => ({
+export const useTopologyStore = create<TopologyStore>((set, get) => {
+  const importOperations = new Map<string, string>();
+  function writable() {
+    if (!LOCAL_BETA_BUILD || USE_SERVER_STORAGE || !get().localEditing) throw new GovernanceError("EAM_READ_ONLY");
+  }
+  function confirmed(rows: TopologyRecord[], confirmation?: GovernanceConfirmation) {
+    for (const row of rows) {
+      const snapshot = projectSnapshot(safeProject(row.project));
+      if (hasGovernance(row.project) && !confirmation) throw new GovernanceError("EAM_CONFIRMATION_REQUIRED");
+      if (confirmation && confirmation.snapshots[row.id] !== snapshot) throw new GovernanceError("EAM_STALE_PREVIEW");
+    }
+    if (confirmation && Object.keys(confirmation.snapshots).some(id => !rows.some(row => row.id === id))) throw new GovernanceError("EAM_STALE_PREVIEW");
+  }
+  async function unsupportedTarget(id?: string, customer = false) {
+    const rows = USE_SERVER_STORAGE ? get().topologies : await topologyDb.topologies.toArray();
+    if (rows.some(row => (customer ? row.customerId === id : row.id === id) && hasGovernance(row.project))) throw new GovernanceError("EAM_PROFILE_UNSUPPORTED");
+  }
+  async function queued<T>(work: () => Promise<T>) {
+    pendingLocalWrites++;
+    set({ saving: true, writeError: undefined });
+    try { return await queueServerWrite(work); }
+    catch (error) { set({ writeError: error instanceof GovernanceError ? "設備治理操作未保存，請重新預覽；原資料已保留。" : "本機儲存失敗，原資料已保留。" }); throw error; }
+    finally { set({ saving: --pendingLocalWrites > 0 }); }
+  }
+  async function localCommand(command: LocalCommand) {
+    writable();
+    const origin = get().activeTopologyId;
+    await queued(async () => {
+      await topologyDb.transaction("rw", topologyDb.topologies, topologyDb.customers, topologyDb.meta, async () => {
+        writable();
+        if (get().activeTopologyId !== origin) throw new GovernanceError("EAM_STALE_PREVIEW");
+        const all = await topologyDb.topologies.toArray();
+        const customerOperation = ["duplicateCustomer", "deleteCustomer", "renameCustomer"].includes(command.action);
+        const targets = customerOperation ? all.filter(row => row.customerId === command.id) : all.filter(row => row.id === (command.id ?? origin));
+        for (const row of targets) safeProject(row.project);
+        const source = targets[0];
+        const timestamp = nowIso();
+        const name = command.name?.trim();
+        const destructive = ["duplicateCustomer", "duplicateTopology", "deleteCustomer", "deleteTopology", "removeDevice"].includes(command.action) || command.action === "createTopology" && command.copyCurrent;
+        if (destructive) confirmed(targets, command.confirmation);
+        let select: TopologyRecord | undefined;
+        if (command.action === "createCustomer") {
+          const empty = makeEmptyCustomer(name); empty.customer.name = name || "新客戶";
+          await topologyDb.customers.add(empty.customer); await topologyDb.topologies.add(empty.topology); select = empty.topology;
+        } else if (command.action === "renameCustomer") {
+          if (name) await topologyDb.customers.update(command.id!, { name, updatedAt: timestamp });
+        } else if (command.action === "renameTopology") {
+          if (!source) throw new GovernanceError("EAM_TARGET_MISSING");
+          assertBackupCapacity(source.project, name || source.name, timestamp);
+          if (name) await topologyDb.topologies.update(source.id, { name, updatedAt: timestamp });
+        } else if (command.action === "createTopology" || command.action === "duplicateTopology") {
+          if (!source) throw new GovernanceError("EAM_TARGET_MISSING");
+          const project = cloneProject(command.action === "duplicateTopology" || command.copyCurrent ? source.project : EMPTY_PROJECT);
+          delete project.governance;
+          select = { ...source, id: uid("topology"), name: name || `${source.name} 複本`, project, createdAt: timestamp, updatedAt: timestamp };
+          await topologyDb.topologies.add(select);
+        } else if (command.action === "duplicateCustomer") {
+          const original = await topologyDb.customers.get(command.id!);
+          if (!original) throw new GovernanceError("EAM_TARGET_MISSING");
+          const customer = { ...original, id: uid("customer"), name: `${original.name} 複本`, createdAt: timestamp, updatedAt: timestamp };
+          await topologyDb.customers.add(customer);
+          for (const row of targets.length ? targets : [makeEmptyCustomer().topology]) {
+            const project = cloneProject(row.project); delete project.governance;
+            const copy = { ...row, id: uid("topology"), customerId: customer.id, project, createdAt: timestamp, updatedAt: timestamp };
+            await topologyDb.topologies.add(copy); select ??= copy;
+          }
+        } else if (command.action === "removeDevice") {
+          if (!source) throw new GovernanceError("EAM_TARGET_MISSING");
+          const deviceId = command.name!;
+          const project = cloneProject(source.project);
+          project.devices = project.devices.filter(device => device.id !== deviceId);
+          project.links = project.links.filter(link => link.from !== deviceId && link.to !== deviceId);
+          if (project.governance) {
+            project.governance.records = project.governance.records.filter(record => record.deviceId !== deviceId);
+            project.governance.events = project.governance.events.filter(event => event.deviceId !== deviceId);
+            if (!project.governance.records.length && !project.governance.events.length) delete project.governance;
+          }
+          await topologyDb.topologies.update(source.id, { project: safeProject(project), updatedAt: timestamp });
+        } else {
+          if (!source) throw new GovernanceError("EAM_TARGET_MISSING");
+          if (command.action === "deleteCustomer") await topologyDb.customers.delete(command.id!);
+          for (const row of targets) await topologyDb.topologies.delete(row.id);
+          const rest = all.filter(row => !targets.some(target => target.id === row.id));
+          if (command.action === "deleteTopology" && !rest.some(row => row.customerId === source.customerId)) {
+            const replacement = { ...makeEmptyCustomer().topology, customerId: source.customerId };
+            await topologyDb.topologies.add(replacement); rest.push(replacement);
+            if (source.id === origin) select = replacement;
+          }
+          if (!rest.length) {
+            const empty = makeEmptyCustomer();
+            await topologyDb.customers.add(empty.customer);
+            await topologyDb.topologies.add(empty.topology); select = empty.topology;
+          } else if (targets.some(row => row.id === origin)) select = rest.find(row => { try { safeProject(row.project); return true; } catch { return false; } });
+        }
+        if (select) await topologyDb.meta.bulkPut([{ key: "activeCustomerId", value: select.customerId }, { key: "activeTopologyId", value: select.id }]);
+        writable();
+        if (get().activeTopologyId !== origin) throw new GovernanceError("EAM_STALE_PREVIEW");
+      });
+      set(await readActiveData());
+    });
+  }
+  return ({
   customers: [],
   topologies: [],
   sites: [],
@@ -372,6 +492,7 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
   project: EMPTY_PROJECT,
   ready: false,
   saving: false,
+  unavailableTopologies: [],
   devUserEmail: DEFAULT_DEV_USER_EMAIL,
 
   initialize: async () => {
@@ -400,7 +521,35 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
     set({ devUserEmail: nextEmail });
   },
 
-  setProject: (updater) => {
+  commitGovernance: async (topologyId, intent, operation) => {
+    try {
+      writable();
+      return await queued(async () => {
+        const result = await topologyDb.transaction("rw", topologyDb.topologies, async (): Promise<GovernanceResult> => {
+          writable();
+          if (get().activeTopologyId !== topologyId) throw new GovernanceError("EAM_STALE_PREVIEW");
+          const row = await topologyDb.topologies.get(topologyId);
+          if (!row) throw new GovernanceError("EAM_TARGET_MISSING");
+          const result = applyGovernance(safeProject(row.project), intent, operation);
+          if (!result.ok || result.outcome !== "saved") return result;
+          assertBackupCapacity(result.project, row.name, operation.at);
+          writable();
+          if (get().activeTopologyId !== topologyId) throw new GovernanceError("EAM_STALE_PREVIEW");
+          await topologyDb.topologies.update(topologyId, { project: safeProject(result.project), updatedAt: operation.at });
+          writable();
+          return result;
+        });
+        if (result.ok) set(state => ({
+          ...(state.activeTopologyId === topologyId ? { project: cloneProject(result.project) } : {}),
+          topologies: state.topologies.map(row => row.id === topologyId ? { ...row, project: cloneProject(result.project), ...(result.outcome === "saved" ? { updatedAt: operation.at } : {}) } : row),
+        }));
+        return result;
+      });
+    } catch (error) { return { ok: false, issues: [{ code: error instanceof GovernanceError ? error.code : "EAM_SAVE_FAILED", severity: "error" }] }; }
+  },
+  removeGovernedDevice: async (topologyId, deviceId, confirmation) => localCommand({ action: "removeDevice", id: topologyId, name: deviceId, confirmation }),
+
+  setProject: async (updater) => {
     const current = get();
     if (LOCAL_BETA_BUILD && !current.localEditing) throw new Error("BTA_PROFILE_INVALID");
     const activeTopologyId = current.activeTopologyId;
@@ -408,14 +557,23 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
       if (!activeTopologyId) return;
       pendingLocalWrites++;
       set({ saving: true, writeError: undefined });
-      void queueServerWrite(async () => {
+      await queueServerWrite(async () => {
         // Derive queued edits from the last committed record, then publish only after commit.
         const saved = await topologyDb.transaction("rw", topologyDb.topologies, async () => {
+          writable();
           const record = await topologyDb.topologies.get(activeTopologyId);
           if (!record) throw new Error("Missing local topology");
-          const next = typeof updater === "function" ? updater(safeProject(record.project)) : updater;
+          writable();
+          if (get().activeTopologyId !== activeTopologyId) throw new GovernanceError("EAM_STALE_PREVIEW");
+          const committed = safeProject(record.project);
+          if (typeof updater !== "function" && projectSnapshot(committed) !== projectSnapshot(current.project)) throw new GovernanceError("EAM_STALE_PREVIEW");
+          const next = safeProject(typeof updater === "function" ? updater(cloneProject(committed)) : updater);
+          const governanceSnapshot = (project: Project) => projectSnapshot({ devices: [], links: [], groups: [], ...(hasGovernance(project) ? { governance: project.governance } : {}) });
+          if (governanceSnapshot(next) !== governanceSnapshot(committed)) throw new GovernanceError("EAM_CONFIRMATION_REQUIRED");
+          assertBackupCapacity(next, record.name, nowIso());
           const changes = { project: safeProject(stripProjectCredentials(next)), updatedAt: nowIso() };
           await topologyDb.topologies.update(activeTopologyId, changes);
+          writable();
           return changes;
         });
         set((state) => ({
@@ -425,6 +583,8 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
       }).catch(() => set({ writeError: "本機儲存失敗，原資料已保留。" })).finally(() => set({ saving: --pendingLocalWrites > 0 }));
       return;
     }
+    if (hasGovernance(current.project)) throw new GovernanceError("EAM_PROFILE_UNSUPPORTED");
+    await unsupportedTarget(activeTopologyId);
     const nextProject = typeof updater === "function" ? updater(current.project) : updater;
     const persistedProject = safeProject(stripProjectCredentials(nextProject));
     const timestamp = nowIso();
@@ -446,7 +606,10 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
       return;
     }
 
-    void topologyDb.topologies.update(activeTopologyId, { project: cloneProject(persistedProject), updatedAt: timestamp })
+    void topologyDb.transaction("rw", topologyDb.topologies, async () => {
+      await unsupportedTarget(activeTopologyId);
+      await topologyDb.topologies.update(activeTopologyId, { project: cloneProject(persistedProject), updatedAt: timestamp });
+    }).catch(() => set({ writeError: "此版本無法改寫此拓樸，原資料已保留。" }))
       .finally(() => set({ saving: false }));
   },
 
@@ -522,6 +685,7 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
   },
 
   createCustomer: async (name, siteId) => {
+    if (LOCAL_BETA_BUILD) return localCommand({ action: "createCustomer", name });
     const trimmed = name.trim();
     if (!trimmed) return;
     if (USE_SERVER_STORAGE) {
@@ -566,7 +730,9 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
     }));
   },
 
-  createTopology: async (name, copyCurrent = true, siteId) => {
+  createTopology: async (name, copyCurrent = true, siteId, confirmation) => {
+    if (LOCAL_BETA_BUILD) return localCommand({ action: "createTopology", name, copyCurrent, confirmation });
+    await unsupportedTarget(get().activeTopologyId);
     const current = get();
     if (!current.activeCustomerId) return;
     if (USE_SERVER_STORAGE) {
@@ -612,7 +778,66 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
     }));
   },
 
-  importProject: async (project, strategy, name, siteId) => {
+  importProject: async (project, strategy, name, siteId, confirmation) => {
+    if (LOCAL_BETA_BUILD) {
+      writable();
+      const operation = confirmation?.operation;
+      if (!operation && (hasGovernance(project) || hasGovernance(get().project))) throw new GovernanceError("EAM_IMPORT_PREVIEW_REQUIRED");
+      if (operation) {
+        assertImportPlan(operation.plan, confirmation!.warningAcknowledged);
+        if (strategy !== operation.strategy || projectSnapshot(project) !== operation.after || name !== operation.name
+          || !operation.operationId || !operation.outputTopologyId || !Number.isFinite(Date.parse(operation.at))) throw new GovernanceError("EAM_OPERATION_CONFLICT");
+        if (strategy === "replace" && confirmation?.replaceSnapshot !== operation.before) throw new GovernanceError("EAM_IMPORT_CONFIRM_REQUIRED");
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([
+          operation.operationId, operation.targetTopologyId, operation.outputTopologyId, operation.customerId,
+          operation.strategy, operation.name, operation.at, operation.before, operation.after,
+        ]))));
+        const fingerprint = [...digest].map(byte => byte.toString(16).padStart(2, "0")).join("");
+        const previous = importOperations.get(operation.operationId);
+        if (previous && previous !== fingerprint) throw new GovernanceError("EAM_OPERATION_CONFLICT");
+        importOperations.set(operation.operationId, fingerprint);
+      }
+      const origin = operation?.targetTopologyId ?? get().activeTopologyId;
+      const customerId = operation?.customerId ?? get().activeCustomerId;
+      const expected = operation?.before ?? projectSnapshot(get().project);
+      const outputId = operation?.outputTopologyId ?? (strategy === "new" ? uid("topology") : origin);
+      const imported = safeProject(project);
+      await queued(async () => {
+        await topologyDb.transaction("rw", topologyDb.topologies, topologyDb.meta, async () => {
+          writable();
+          if (!origin || !customerId || !outputId || get().activeCustomerId !== customerId
+            || ![origin, outputId].includes(get().activeTopologyId ?? "")) throw new GovernanceError("EAM_STALE_PREVIEW");
+          const row = await topologyDb.topologies.get(origin);
+          writable();
+          if (get().activeCustomerId !== customerId || ![origin, outputId].includes(get().activeTopologyId ?? "")) throw new GovernanceError("EAM_STALE_PREVIEW");
+          if (!row || row.customerId !== customerId) throw new GovernanceError("EAM_TARGET_MISSING");
+          if (operation) {
+            assertImportPlan(operation.plan, confirmation!.warningAcknowledged);
+            const output = strategy === "new" ? await topologyDb.topologies.get(outputId) : row;
+            writable();
+            if (get().activeCustomerId !== customerId || ![origin, outputId].includes(get().activeTopologyId ?? "")) throw new GovernanceError("EAM_STALE_PREVIEW");
+            if (output && output.customerId === customerId && projectSnapshot(safeProject(output.project)) === operation.after
+              && (strategy !== "new" || output.name === operation.name)) return;
+            if (strategy === "new" && output) throw new GovernanceError("EAM_OPERATION_CONFLICT");
+          }
+          if (get().activeTopologyId !== origin) throw new GovernanceError("EAM_STALE_PREVIEW");
+          if (projectSnapshot(safeProject(row.project)) !== expected) throw new GovernanceError("EAM_STALE_PREVIEW");
+          const timestamp = operation?.at ?? nowIso();
+          assertBackupCapacity(imported, strategy === "new" ? name?.trim() || "匯入拓樸" : row.name, timestamp);
+          if (strategy === "new") {
+            const copy = { ...row, id: outputId, name: name?.trim() || "匯入拓樸", project: imported, createdAt: timestamp, updatedAt: timestamp };
+            await topologyDb.topologies.add(copy);
+            await topologyDb.meta.bulkPut([{ key: "activeCustomerId", value: customerId }, { key: "activeTopologyId", value: copy.id }]);
+          } else await topologyDb.topologies.update(origin, { project: imported, updatedAt: timestamp });
+          writable();
+          if (get().activeTopologyId !== origin || get().activeCustomerId !== customerId) throw new GovernanceError("EAM_STALE_PREVIEW");
+        });
+        set(await readActiveData());
+      });
+      return;
+    }
+    assertExchangeReady(project);
+    await unsupportedTarget(get().activeTopologyId);
     const current = get();
     const importedProject = safeProject(project);
     if (!current.activeCustomerId) throw new Error("匯入前必須先選擇客戶。");
@@ -695,6 +920,8 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
   },
 
   renameCustomer: async (customerId, name) => {
+    if (LOCAL_BETA_BUILD) return localCommand({ action: "renameCustomer", id: customerId, name });
+    await unsupportedTarget(customerId, true);
     const trimmed = name.trim();
     if (!trimmed) return;
     if (USE_SERVER_STORAGE) {
@@ -712,6 +939,8 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
   },
 
   renameTopology: async (topologyId, name) => {
+    if (LOCAL_BETA_BUILD) return localCommand({ action: "renameTopology", id: topologyId, name });
+    await unsupportedTarget(topologyId);
     const trimmed = name.trim();
     if (!trimmed) return;
     if (USE_SERVER_STORAGE) {
@@ -728,7 +957,9 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
     }));
   },
 
-  duplicateCustomer: async (customerId) => {
+  duplicateCustomer: async (customerId, confirmation) => {
+    if (LOCAL_BETA_BUILD) return localCommand({ action: "duplicateCustomer", id: customerId, confirmation });
+    await unsupportedTarget(customerId, true);
     const current = get();
     const sourceCustomer = current.customers.find((customer) => customer.id === customerId);
     if (!sourceCustomer) return;
@@ -777,7 +1008,9 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
     }));
   },
 
-  duplicateTopology: async (topologyId) => {
+  duplicateTopology: async (topologyId, confirmation) => {
+    if (LOCAL_BETA_BUILD) return localCommand({ action: "duplicateTopology", id: topologyId, confirmation });
+    await unsupportedTarget(topologyId);
     const current = get();
     const source = current.topologies.find((topology) => topology.id === topologyId);
     if (!source) return;
@@ -815,7 +1048,9 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
     }));
   },
 
-  deleteCustomer: async (customerId) => {
+  deleteCustomer: async (customerId, confirmation) => {
+    if (LOCAL_BETA_BUILD) return localCommand({ action: "deleteCustomer", id: customerId, confirmation });
+    await unsupportedTarget(customerId, true);
     const current = get();
     if (USE_SERVER_STORAGE) {
       const dataset = await serverAction({ action: "deleteCustomer", customerId });
@@ -866,7 +1101,9 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
     });
   },
 
-  deleteTopology: async (topologyId) => {
+  deleteTopology: async (topologyId, confirmation) => {
+    if (LOCAL_BETA_BUILD) return localCommand({ action: "deleteTopology", id: topologyId, confirmation });
+    await unsupportedTarget(topologyId);
     const current = get();
     const deleting = current.topologies.find((topology) => topology.id === topologyId);
     if (!deleting) return;
@@ -921,4 +1158,5 @@ export const useTopologyStore = create<TopologyStore>((set, get) => ({
       project: activeProject,
     });
   },
-}));
+  });
+});

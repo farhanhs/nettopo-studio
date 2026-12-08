@@ -1,5 +1,6 @@
 import Papa from "papaparse";
 import { z } from "zod";
+import { GOVERNANCE_FIELDS, GovernanceSchema, GovernanceError, assertBackupCapacity, hasGovernance, projectSnapshot, projectForSharing, requireValidGovernance, validate as validateGovernance } from "./equipment-governance.ts";
 
 import { MASKED_SECRET, isMaskedCredentialUsername, maskCredentialUsername } from "./credential-masking.ts";
 import { buildMissingInfo, countMissingInfo, MissingInfoSchema, type MissingInfoItem } from "./topology-missing-info.ts";
@@ -84,19 +85,27 @@ export const GroupSchema = z.object({
 }).strip();
 
 export const ProjectSchema = z.object({
+  governance: GovernanceSchema.optional(),
   devices: z.array(DeviceSchema).max(DEVICE_LIMIT),
   links: z.array(LinkSchema).max(LINK_LIMIT),
   groups: z.array(GroupSchema).max(GROUP_LIMIT),
 }).strict();
 
-export const ProjectExportSchema = z.object({
-  schemaVersion: z.literal(PROJECT_SCHEMA_VERSION),
+const envelopeFields = {
   kind: z.literal("nettopo-project"),
   sharing: z.enum(SHARING),
   exportedAt: z.iso.datetime(),
   topologyName: optionalText,
-  project: ProjectSchema,
+};
+const StrictProjectSchema = ProjectSchema.extend({
+  devices: z.array(DeviceSchema.strict()).max(DEVICE_LIMIT),
+  links: z.array(LinkSchema.strict()).max(LINK_LIMIT),
+  groups: z.array(GroupSchema.strict()).max(GROUP_LIMIT),
 });
+export const ProjectExportSchema = z.discriminatedUnion("schemaVersion", [
+  z.object({ ...envelopeFields, schemaVersion: z.literal(1), project: ProjectSchema.omit({ governance: true }) }).strip(),
+  z.object({ ...envelopeFields, schemaVersion: z.literal(2), project: StrictProjectSchema }).strict(),
+]).refine(value => value.sharing !== "safe" || !hasGovernance(value.project), "EAM_SAFE_GOVERNANCE");
 
 export const MaskedCredentialSchema = z.object({
   projectDeviceId: z.string().trim().min(1).max(128),
@@ -225,6 +234,7 @@ const LEGACY_FIELDS = {
 
 function cloneProject(project: Project): Project {
   return {
+    ...(hasGovernance(project) ? { governance: structuredClone(project.governance) } : {}),
     devices: project.devices.map((device) => ({ ...device })),
     links: project.links.map((link) => ({ ...link })),
     groups: project.groups.map((group) => ({ ...group })),
@@ -258,6 +268,7 @@ function stripUndefined<T extends object>(record: T): T {
 
 function normalizeProject(project: Project): Project {
   return {
+    ...(hasGovernance(project) ? { governance: structuredClone(project.governance) } : {}),
     devices: project.devices.map((device, index) => {
       const position = nextPosition(index);
       return stripUndefined({
@@ -284,7 +295,8 @@ function normalizeProject(project: Project): Project {
 }
 
 export function canonicalProjectForTransfer(project: Project, options?: { safe?: boolean }): Project {
-  const parsed = normalizeProject(ProjectSchema.parse(project));
+  const parsed = normalizeProject(projectForSharing(requireValidGovernance(ProjectSchema.parse(project)), options?.safe ? "safe" : "full"));
+  if (parsed.governance) parsed.governance.records.sort((a, b) => a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0);
   if (!options?.safe) return parsed;
   return {
     ...parsed,
@@ -557,6 +569,14 @@ function buildPlan(input: BuildPlanInput): ImportBundlePlan {
   else issues.push(...zodIssues(parsedProject.error));
 
   issues.push(...validateProjectRelations(project));
+  const governance = validateGovernance(project);
+  if (!governance.ok) {
+    issues.push(importIssue({ code: "EAM_INVALID_GOVERNANCE", severity: "error", blocking: true, phase: "relation", message: "治理資料格式、引用或容量不合，請修正來源。" }));
+    project = { devices: [], links: [], groups: [] };
+  } else {
+    project = governance.project;
+    for (const warning of governance.issues) issues.push({ code: warning.code, severity: "warning", phase: "relation", message: "設備識別資料重複，請確認是否為不同設備。" });
+  }
   project = removeMissingGroupReferences(project);
 
   const missingInfo = buildMissingInfo(project, input.missingInfo ?? []);
@@ -584,30 +604,44 @@ function buildPlan(input: BuildPlanInput): ImportBundlePlan {
   };
 }
 
-export function createProjectExport(project: Project, options?: { safe?: boolean; topologyName?: string; exportedAt?: string }): ProjectExport {
-  const sharing = normalizeSharing(options?.safe);
-  const exportedProject = cloneProject(ProjectSchema.parse(project));
-  if (sharing === "safe") {
-    exportedProject.devices = exportedProject.devices.map((device) => ({
-      ...device,
-      ip: undefined,
-      mac: undefined,
-      location: undefined,
-      url: undefined,
-    }));
+export function prepareDraftImport(input: { project: unknown; maskedCredentials?: MaskedCredentialRow[]; issues?: ImportIssue[] }, options: { sourceNames: string[]; suggestedName: string }): ImportBundlePlan {
+  const project = input.project as Partial<Project> | null;
+  if (!project || !Array.isArray(project.devices) || !Array.isArray(project.links) || !Array.isArray(project.groups)
+    || project.devices.length > 5000 || project.links.length > 20000 || project.groups.length > 1000 || (input.maskedCredentials?.length ?? 0) > 5000) {
+    return buildPlan({ sourceKind: "document", ...options, project: { devices: [], links: [], groups: [] }, issues: [{ code: "DOC_LIMIT_EXCEEDED", severity: "error", blocking: true, message: "文件記錄超過匯入上限。", phase: "row" }] });
   }
-  return ProjectExportSchema.parse({
-    schemaVersion: PROJECT_SCHEMA_VERSION,
-    kind: "nettopo-project",
-    sharing,
-    exportedAt: options?.exportedAt ?? new Date().toISOString(),
-    topologyName: options?.topologyName,
-    project: exportedProject,
+  const parsed = ProjectSchema.safeParse(input.project);
+  return buildPlan({
+    sourceKind: "document", ...options,
+    project: parsed.success ? parsed.data : { devices: [], links: [], groups: [] },
+    maskedCredentials: input.maskedCredentials,
+    issues: [...(input.issues ?? []), ...(parsed.success ? [] : zodIssues(parsed.error))],
   });
 }
 
+export function createProjectExport(project: Project, options?: { safe?: boolean; topologyName?: string; exportedAt?: string }): ProjectExport {
+  const sharing = normalizeSharing(options?.safe);
+  const exportedProject = canonicalProjectForTransfer(project, { safe: sharing === "safe" });
+  const exportedAt = options?.exportedAt ?? new Date().toISOString();
+  const envelope = ProjectExportSchema.parse({
+    schemaVersion: hasGovernance(exportedProject) ? 2 : PROJECT_SCHEMA_VERSION,
+    kind: "nettopo-project",
+    sharing,
+    exportedAt,
+    topologyName: options?.topologyName,
+    project: exportedProject,
+  });
+  assertBackupCapacity(envelope.project, envelope.topologyName, envelope.exportedAt);
+  return envelope;
+}
+
 export function projectExportToJson(project: Project, options?: { safe?: boolean; topologyName?: string; exportedAt?: string }) {
-  return `${JSON.stringify(createProjectExport(project, options), null, 2)}\n`;
+  const envelope = createProjectExport(project, options);
+  return envelope.schemaVersion === 2 ? JSON.stringify(envelope) : `${JSON.stringify(envelope, null, 2)}\n`;
+}
+
+export function governanceOmission(project: Project) {
+  return { records: project.governance?.records.length ?? 0, events: project.governance?.events.length ?? 0 };
 }
 
 function csvRows<T extends Record<string, unknown>>(fields: readonly string[], data: T[]) {
@@ -618,9 +652,11 @@ export function projectToCsvFiles(project: Project, options?: {
   safe?: boolean;
   maskedCredentials?: MaskedCredentialRow[];
   missingInfo?: MissingInfoItem[];
+  governanceOmissionSnapshot?: string;
 }): CsvBundleFiles {
+  if (hasGovernance(project) && options?.governanceOmissionSnapshot !== projectSnapshot(project)) throw new GovernanceError("EAM_CSV_CONFIRM_REQUIRED");
   const sharing = normalizeSharing(options?.safe);
-  const validated = ProjectSchema.parse(project);
+  const validated = requireValidGovernance(ProjectSchema.parse(project));
   const redactedDevices = validated.devices.map((device) => ({
     schemaVersion: CSV_BUNDLE_SCHEMA_VERSION,
     sharing,
@@ -682,6 +718,7 @@ export async function projectToCsvBundleZip(project: Project, options?: {
   safe?: boolean;
   maskedCredentials?: MaskedCredentialRow[];
   missingInfo?: MissingInfoItem[];
+  governanceOmissionSnapshot?: string;
 }) {
   const { zipSync, strToU8 } = await import("fflate");
   const files = projectToCsvFiles(project, options);
@@ -712,8 +749,19 @@ function parseCsvRows(source: ImportSource, issues: ImportIssue[]) {
 function parseJsonSource(source: ImportSource, issues: ImportIssue[]) {
   try {
     const raw = JSON.parse(source.text) as unknown;
-    const envelope = ProjectExportSchema.safeParse(raw);
-    if (envelope.success) return { project: envelope.data.project, name: envelope.data.topologyName };
+    const reservedKeys = new Set(["governance", "governanceVersion", "eventId", ...GOVERNANCE_FIELDS]);
+    const containsReserved = (value: unknown): boolean => Boolean(value && typeof value === "object" && Object.entries(value).some(([key, child]) => reservedKeys.has(key) || containsReserved(child)));
+    // Detect reserved keys before legacy parsing or any stripping transforms.
+    const enveloped = raw && typeof raw === "object" && ["kind", "schemaVersion", "project", "sharing", "exportedAt"].some(key => Object.hasOwn(raw, key));
+    if (enveloped) {
+      if (!("schemaVersion" in raw) || raw.schemaVersion !== 2) {
+        if (containsReserved(raw)) throw new GovernanceError("EAM_JSON_VERSION_REQUIRED");
+      }
+      const envelope = ProjectExportSchema.safeParse(raw);
+      if (!envelope.success) throw new GovernanceError("EAM_JSON_INVALID");
+      return { project: requireValidGovernance(envelope.data.project), name: envelope.data.topologyName };
+    }
+    if (containsReserved(raw)) throw new GovernanceError("EAM_JSON_VERSION_REQUIRED");
     const legacy = ProjectSchema.safeParse(raw);
     if (legacy.success) {
       issues.push({
@@ -725,12 +773,12 @@ function parseJsonSource(source: ImportSource, issues: ImportIssue[]) {
       });
       return { project: legacy.data };
     }
-    issues.push(...zodIssues(envelope.error, source.name));
-  } catch (error) {
+    throw new GovernanceError("EAM_JSON_INVALID");
+  } catch {
     issues.push({
       severity: "error",
       code: "json.parse",
-      message: error instanceof Error ? error.message : "JSON parse failed.",
+      message: "JSON 格式、版本或治理資料不受支援，未匯入任何資料。",
       path: source.name,
       phase: "row",
       blocking: true,
@@ -1057,8 +1105,8 @@ export function applyImportPlanExclusions(plan: ImportPlan, exclusions: {
   const excludedLinks = new Set(exclusions.linkIds ?? []);
   const excludedGroups = new Set(exclusions.groupIds ?? []);
   const excludedMissing = new Set(exclusions.missingInfoIds ?? []);
-  const retainedDeviceIds = new Set(plan.project.devices.filter((device) => !excludedDevices.has(device.id)).map((device) => device.id));
-  const project = {
+  const retainedDeviceIds = new Set(plan.project.devices.filter((device) => !excludedDevices.has(device.id) && !excludedGroups.has(device.groupId ?? "")).map((device) => device.id));
+  const project: Project = {
     devices: plan.project.devices.filter((device) => !excludedDevices.has(device.id) && !excludedGroups.has(device.groupId ?? "")),
     links: plan.project.links.filter((link) =>
       !excludedLinks.has(link.id) &&
@@ -1066,6 +1114,11 @@ export function applyImportPlanExclusions(plan: ImportPlan, exclusions: {
       retainedDeviceIds.has(link.to),
     ),
     groups: plan.project.groups.filter((group) => !excludedGroups.has(group.id)),
+    ...(plan.project.governance ? { governance: {
+      governanceVersion: 1 as const,
+      records: plan.project.governance.records.filter(record => retainedDeviceIds.has(record.deviceId)),
+      events: plan.project.governance.events.filter(event => retainedDeviceIds.has(event.deviceId)),
+    } } : {}),
   };
   return buildPlan({
     sourceKind: plan.sourceKind,
@@ -1074,7 +1127,7 @@ export function applyImportPlanExclusions(plan: ImportPlan, exclusions: {
     project,
     maskedCredentials: plan.maskedCredentials.filter((credential) => retainedDeviceIds.has(credential.projectDeviceId)),
     missingInfo: plan.missingInfo.filter((item) => !excludedMissing.has(item.id) && (!item.entityId || retainedDeviceIds.has(item.entityId))),
-    issues: plan.issues.filter((issue) => issue.severity !== "error"),
+    issues: plan.issues.filter((issue) => issue.phase !== "relation" && issue.phase !== "missing-info"),
   });
 }
 
@@ -1090,8 +1143,18 @@ function uniqueId(id: string, used: Set<string>) {
   return next;
 }
 
-export function materializeImportBundle(current: Project, plan: ImportPlan, strategy: ImportStrategy) {
+export function assertImportPlan(plan: ImportPlan, warningAcknowledged: boolean) {
+  if (!plan.canApply || plan.issues.some(issue => issue.blocking || issue.severity === "error")
+    || plan.summary.missingBlocking > 0 || plan.missingInfo.some(item => item.severity === "blocking")) throw new GovernanceError("EAM_IMPORT_BLOCKED");
+  if (!warningAcknowledged && (plan.summary.missingWarnings > 0 || plan.issues.some(issue => issue.severity === "warning"))) throw new GovernanceError("EAM_IMPORT_ACK_REQUIRED");
+  const checked = canonicalProjectForTransfer(plan.project);
+  if (hasBlockingIssue(validateProjectRelations(checked))) throw new GovernanceError("EAM_IMPORT_BLOCKED");
+}
+
+export function materializeImportBundle(current: Project, plan: ImportPlan, strategy: ImportStrategy, uuid = () => crypto.randomUUID()) {
   if (!plan.canApply) throw new Error("ImportPlan cannot be applied while it has blocking errors.");
+  assertImportPlan(plan, true);
+  requireValidGovernance(current);
   const planProject = canonicalProjectForTransfer(plan.project);
   if (strategy !== "merge") {
     return {
@@ -1126,16 +1189,49 @@ export function materializeImportBundle(current: Project, plan: ImportPlan, stra
     projectDeviceId: deviceMap.get(credential.projectDeviceId) ?? credential.projectDeviceId,
   }));
 
+  const governance = current.governance || planProject.governance ? {
+    governanceVersion: 1 as const,
+    records: [...structuredClone(current.governance?.records ?? []), ...(planProject.governance?.records ?? []).map(record => ({ ...record, deviceId: deviceMap.get(record.deviceId)! }))],
+    events: structuredClone(current.governance?.events ?? []),
+  } : undefined;
+  const eventIds = new Set(governance?.events.map(event => event.eventId));
+  for (const event of planProject.governance?.events ?? []) {
+    let eventId = event.eventId;
+    if (eventIds.has(eventId)) {
+      eventId = uuid();
+      if (eventIds.has(eventId)) throw new GovernanceError("EAM_OPERATION_CONFLICT");
+    }
+    eventIds.add(eventId);
+    governance!.events.push({ ...structuredClone(event), eventId, deviceId: deviceMap.get(event.deviceId)! });
+  }
   return {
-    project: {
+    project: requireValidGovernance({
       devices: [...current.devices.map((device) => ({ ...device })), ...devices],
       links: [...current.links.map((link) => ({ ...link })), ...links],
       groups: [...current.groups.map((group) => ({ ...group })), ...groups],
-    },
+      ...(governance ? { governance } : {}),
+    }),
     maskedCredentials,
   };
 }
 
 export function materializeImport(current: Project, plan: ImportPlan, strategy: ImportStrategy): Project {
   return materializeImportBundle(current, plan, strategy).project;
+}
+
+export type ImportOperation = {
+  operationId: string; targetTopologyId: string; outputTopologyId: string; customerId: string;
+  strategy: ImportStrategy; name: string; at: string; before: string; after: string;
+  plan: ImportPlan; project: Project;
+};
+
+export function prepareImportOperation(current: Project, plan: ImportPlan, strategy: ImportStrategy,
+  target: { topologyId: string; customerId: string; name: string }, uuid = () => crypto.randomUUID(), at = new Date().toISOString()): ImportOperation {
+  const project = materializeImportBundle(current, plan, strategy, uuid).project;
+  assertBackupCapacity(project, target.name, at);
+  const checked = validateGovernance(project), previewPlan = structuredClone(plan);
+  if (!checked.ok) throw new GovernanceError("EAM_IMPORT_BLOCKED");
+  for (const issue of checked.issues) if (!previewPlan.issues.some(item => item.code === issue.code)) previewPlan.issues.push({ code: issue.code, severity: "warning", phase: "preview", message: "匯入結果包含重複設備識別資料，會保留不同設備，請確認。" });
+  return { operationId: uuid(), targetTopologyId: target.topologyId, outputTopologyId: strategy === "new" ? uuid() : target.topologyId,
+    customerId: target.customerId, strategy, name: target.name, at, before: projectSnapshot(current), after: projectSnapshot(project), plan: previewPlan, project };
 }
