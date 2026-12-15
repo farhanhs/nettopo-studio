@@ -493,10 +493,23 @@ button { cursor: pointer; }
 .import-table { display: grid; gap: 0; }
 .device-import-row, .link-import-row, .credential-grid { display: grid; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid #eef1f5; color: #4e5a6c; font-size: 11px; }
 .device-import-row { grid-template-columns: minmax(140px, 1.3fr) 110px minmax(100px, 1fr) minmax(90px, 1fr); }
-.link-import-row { grid-template-columns: minmax(180px, 1.4fr) 90px minmax(120px, 1fr) minmax(120px, 1fr); }
+.link-import-row { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; line-height: 1.5; }
+.link-import-row, .link-import-row * { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.link-import-endpoint { display: grid; gap: 4px; }
+.link-import-label { color: var(--ink); font-weight: 800; }
+.link-import-id { color: var(--muted); }
+.link-import-row dl { margin: 0; }
+.link-import-row dt { color: var(--muted); }
+.link-import-row dd { margin: 0; color: var(--ink); }
+.link-import-endpoint dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; }
+.link-import-details { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 600px) {
+  .link-import-row { grid-template-columns: minmax(0, 1fr); }
+  .link-import-endpoint + .link-import-endpoint { padding-top: 8px; border-top: 1px solid var(--line); }
+}
 .credential-grid { grid-template-columns: minmax(140px, 1.2fr) 130px minmax(120px, 1fr) 90px; }
 .import-table-head { color: #2f3a4c; background: #f6f8fb; font-weight: 800; }
-.device-import-row strong, .link-import-row strong, .credential-grid span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-import-row strong, .credential-grid span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .missing-list { display: grid; gap: 8px; padding: 10px; }
 .missing-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 11px; border: 1px solid var(--line); border-radius: 8px; background: #fafbfc; }
 .missing-item div { display: grid; gap: 4px; min-width: 0; }

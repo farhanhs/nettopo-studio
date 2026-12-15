@@ -1,0 +1,18 @@
+{
+  "project": {
+    "devices": [
+      {"id":"qa-west-001","name":"合成交換器","type":"switch","x":128,"y":96},
+      {"id":"qa-east-002","name":"合成交換器","type":"switch","x":388,"y":216},
+      {"id":"qa-long-endpoint-1234567890-ABCDEFGHIJKLMNOPQRSTUVWXYZ-1234567890","name":"合成長名稱設備ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ","type":"router","x":660,"y":278}
+    ],
+    "links": [
+      {"id":"qa-both","from":"qa-west-001","to":"qa-east-002","kind":"wired","fromPort":"01","toPort":"02","vlan":"0042","speed":"1 Gbps"},
+      {"id":"qa-source-only","from":"qa-east-002","to":"qa-west-001","kind":"wired","fromPort":"03","vlan":"0043","speed":"10 Gbps"},
+      {"id":"qa-target-only","from":"qa-west-001","to":"qa-long-endpoint-1234567890-ABCDEFGHIJKLMNOPQRSTUVWXYZ-1234567890","kind":"wired","toPort":"QA-LONG-PORT-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
+      {"id":"qa-neither","from":"qa-long-endpoint-1234567890-ABCDEFGHIJKLMNOPQRSTUVWXYZ-1234567890","to":"qa-east-002","kind":"wireless"}
+    ],
+    "groups":[]
+  },
+  "missingTargetId":"qa-unresolved-target",
+  "canvasDecoy":{"id":"qa-west-001","name":"QA 目前畫布干擾設備","type":"client","x":12,"y":24}
+}

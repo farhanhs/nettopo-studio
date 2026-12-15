@@ -1,0 +1,31 @@
+{
+  "kind": "nettopo-project",
+  "schemaVersion": 2,
+  "sharing": "full",
+  "exportedAt": "2026-12-15T02:30:00.000Z",
+  "topologyName": "接線核對演練｜非正式資料",
+  "project": {
+    "devices": [
+      { "id": "core", "name": "核心交換器", "type": "switch", "ip": "192.0.2.1", "x": 340, "y": 20 },
+      { "id": "sw-a", "name": "樓層交換器", "type": "switch", "ip": "192.0.2.11", "x": 100, "y": 260 },
+      { "id": "sw-b", "name": "樓層交換器", "type": "switch", "ip": "192.0.2.12", "x": 580, "y": 260 },
+      { "id": "lab-nas", "name": "合成資料備份儲存設備", "type": "nas", "ip": "192.0.2.21", "x": 100, "y": 500 },
+      { "id": "lab-camera", "name": "測試攝影機", "type": "camera", "ip": "192.0.2.22", "x": 580, "y": 500 }
+    ],
+    "links": [
+      { "id": "both", "from": "core", "to": "sw-a", "kind": "wired", "fromPort": "01", "toPort": "Uplink-A", "vlan": "20", "speed": "10 Gbps" },
+      { "id": "source", "from": "core", "to": "sw-b", "kind": "wired", "fromPort": "02", "vlan": "30", "speed": "10 Gbps" },
+      { "id": "destination", "from": "sw-a", "to": "lab-nas", "kind": "wired", "toPort": "LAN-01", "speed": "1 Gbps" },
+      { "id": "unknown", "from": "sw-b", "to": "lab-camera", "kind": "wired" }
+    ],
+    "groups": [],
+    "governance": {
+      "governanceVersion": 1,
+      "records": [
+        { "deviceId": "sw-a", "recordKind": "individual", "lifecycleStatus": "inUse", "assetNumber": "001", "purpose": "合成接線演練 A" },
+        { "deviceId": "sw-b", "recordKind": "individual", "lifecycleStatus": "inUse", "assetNumber": "002", "purpose": "合成接線演練 B" }
+      ],
+      "events": []
+    }
+  }
+}

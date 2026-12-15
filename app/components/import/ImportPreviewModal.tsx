@@ -49,6 +49,7 @@ export function ImportPreviewModal({
   resultBlocked,
 }: ImportPreviewModalProps) {
   const [tab, setTab] = useState<ImportTab>("summary");
+  const previewDevices = new Map(plan.project.devices.map((device) => [device.id, device]));
   const needsWarningAck = plan.summary.missingWarnings > 0 || plan.issues.some((issue) => issue.severity === "warning");
   const canConfirm = plan.canApply && !resultBlocked && (!needsWarningAck || warningAcknowledged) && !busy;
   const sortedMissing = [...plan.missingInfo].sort((left, right) => severityRank(left) - severityRank(right) || left.id.localeCompare(right.id));
@@ -90,10 +91,23 @@ export function ImportPreviewModal({
           <div className="import-table">
             {plan.project.links.map((link) => (
               <div className="link-import-row" key={link.id}>
-                <strong>{link.from} → {link.to}</strong>
-                <span>{link.kind}</span>
-                <span>{[link.fromPort, link.toPort].filter(Boolean).join(" / ") || "Port 未提供"}</span>
-                <span>{[link.vlan && `VLAN ${link.vlan}`, link.speed].filter(Boolean).join(" / ") || "細節未提供"}</span>
+                <div className="link-import-endpoint">
+                  <span className="link-import-label">來源設備</span>
+                  <strong>{previewDevices.get(link.from)?.name ?? "未解析設備"}</strong>
+                  <span className="link-import-id">預覽 ID：{link.from}</span>
+                  <dl><dt>來源埠</dt><dd>{link.fromPort || "未提供"}</dd></dl>
+                </div>
+                <div className="link-import-endpoint">
+                  <span className="link-import-label">目的設備</span>
+                  <strong>{previewDevices.get(link.to)?.name ?? "未解析設備"}</strong>
+                  <span className="link-import-id">預覽 ID：{link.to}</span>
+                  <dl><dt>目的埠</dt><dd>{link.toPort || "未提供"}</dd></dl>
+                </div>
+                <dl className="link-import-details">
+                  <div><dt>種類</dt><dd>{link.kind}</dd></div>
+                  <div><dt>VLAN</dt><dd>{link.vlan || "未提供"}</dd></div>
+                  <div><dt>速率</dt><dd>{link.speed || "未提供"}</dd></div>
+                </dl>
               </div>
             ))}
           </div>
