@@ -1,0 +1,14 @@
+{
+  "devices": [
+    {"id":"qa-a","name":"QA 同名交換器","type":"switch","x":80,"y":120},
+    {"id":"qa-b","name":"QA 同名交換器","type":"switch","x":400,"y":120},
+    {"id":"qa-c","name":"QA 對端路由器","type":"router","x":400,"y":320},
+    {"id":"qa-w","name":"QA 無線節點","type":"client","x":80,"y":320}
+  ],
+  "links": [
+    {"id":"qa-primary","from":"qa-a","to":"qa-b","kind":"wired","fromPort":"01","toPort":"Gi1/0/01","vlan":"0042","speed":"7 Gbps"},
+    {"id":"qa-late-port","from":"qa-c","to":"qa-a","kind":"wired","fromPort":"xe-0/0/9"},
+    {"id":"qa-wireless","from":"qa-b","to":"qa-w","kind":"wireless"}
+  ],
+  "groups":[]
+}

@@ -25,6 +25,8 @@ import { FileDropZone } from "./components/import/FileDropZone";
 import { ImportPreviewModal } from "./components/import/ImportPreviewModal";
 import { DocumentImportEditor, type DocumentImportBridge } from "./components/import/DocumentImportEditor";
 import { TrustedNetworkReader } from "./components/topology/TrustedNetworkReader";
+import { ConnectedPorts, LinkEndpointFields } from "./components/topology/LinkEndpointFields";
+import { sameConnection, validateLink } from "./lib/link-endpoints";
 import { EquipmentGovernanceInspector, LIFECYCLE_LABELS } from "./components/EquipmentGovernanceInspector";
 import { GovernanceError, hasGovernance, LIFECYCLE_STATUSES, projectSnapshot } from "./lib/equipment-governance";
 import { upcastProject } from "./lib/trusted-network-model";
@@ -167,47 +169,6 @@ function downloadBinary(filename: string, content: Uint8Array, type: string) {
   anchor.download = filename;
   anchor.click();
   URL.revokeObjectURL(url);
-}
-
-function normalizePort(value?: string) {
-  return (value ?? "").trim().toLowerCase();
-}
-
-function endpointKey(deviceId: string, port?: string) {
-  const normalizedPort = normalizePort(port);
-  return normalizedPort ? `${deviceId}:${normalizedPort}` : "";
-}
-
-function linkPairKey(link: Pick<Link, "from" | "to" | "fromPort" | "toPort">) {
-  const a = endpointKey(link.from, link.fromPort);
-  const b = endpointKey(link.to, link.toPort);
-  return [a, b].sort().join("|");
-}
-
-function validateLink(project: Project, link: Link, ignoreId?: string) {
-  if (!link.from || !link.to || link.from === link.to) return "請選擇兩台不同設備。";
-  if (link.kind !== "wired") return "";
-
-  const fromEndpoint = endpointKey(link.from, link.fromPort);
-  const toEndpoint = endpointKey(link.to, link.toPort);
-  if (!fromEndpoint || !toEndpoint) return "實體有線連線需要填寫來源與目的介面。";
-
-  const duplicatePair = linkPairKey(link);
-  for (const existing of project.links) {
-    if (existing.id === ignoreId || existing.kind !== "wired") continue;
-    if (linkPairKey(existing) === duplicatePair) {
-      return "已有相同兩端設備與介面的連線；連線視為雙向，不需要建立反向重複連線。";
-    }
-    const existingEndpoints = [
-      endpointKey(existing.from, existing.fromPort),
-      endpointKey(existing.to, existing.toPort),
-    ];
-    if (existingEndpoints.includes(fromEndpoint) || existingEndpoints.includes(toEndpoint)) {
-      return "其中一個設備介面已被其他實體連線使用；同一個實體介面不能接到兩條線。";
-    }
-  }
-
-  return "";
 }
 
 function safePanelLayout(value: string | null) {
@@ -1119,7 +1080,10 @@ function TopologyApp() {
       setNotice(error);
       return;
     }
-    await setProject((current) => ({ ...current, links: [...current.links, link] }));
+    await setProject((current) => {
+      if (validateLink(current, link)) throw new Error("Link endpoints changed");
+      return { ...current, links: [...current.links, link] };
+    });
     if (useTopologyStore.getState().writeError) return;
     setSelection({ kind: "link", id: link.id });
     setShowLinkForm(false);
@@ -1615,10 +1579,14 @@ function TopologyApp() {
       setNotice(error);
       return;
     }
-    await setProject((current) => ({
-      ...current,
-      links: current.links.map((link) => link.id === id ? next : link),
-    }));
+    const original = project.links.find(link => link.id === id);
+    await setProject((current) => {
+      const latest = current.links.find(link => link.id === id);
+      if (!latest || !original || !sameConnection(latest, original) || validateLink(current, next, id)) {
+        throw new Error("Link endpoints changed");
+      }
+      return { ...current, links: current.links.map(link => link.id === id ? next : link) };
+    });
     if (useTopologyStore.getState().writeError) return;
     setNotice("連線資料已更新");
   }
@@ -1839,7 +1807,11 @@ function TopologyApp() {
                     return (
                       <button className={`link-row ${linkVisualClass(link)} ${selection?.kind === "link" && selection.id === link.id ? "selected" : ""}`} key={link.id} onClick={() => setSelection({ kind: "link", id: link.id })}>
                         <span>{link.kind === "wired" ? "--" : "~"}</span>
-                        <div><strong>{a?.name} → {b?.name}</strong><small>{link.fromPort || "Port"} / {link.toPort || "Port"} · {link.speed || "未標示速率"} {link.vlan && `· VLAN ${link.vlan}`}</small></div>
+                        <div><strong>{a?.name} → {b?.name}</strong>
+                          <small>來源：{link.from} ／ {link.fromPort || "未提供"}</small>
+                          <small>目的：{link.to} ／ {link.toPort || "未提供"}</small>
+                          <small>{link.speed || "未標示速率"} {link.vlan && `· VLAN ${link.vlan}`}</small>
+                        </div>
                       </button>
                     );
                   })}
@@ -1961,7 +1933,8 @@ function TopologyApp() {
             <h2>資訊欄位</h2>
             {selectedDevice && <DeviceInspector key={`device-${selectedDevice.id}`} device={selectedDevice} groups={project.groups} canEdit={canWriteActiveTopology} onSave={(data) => updateDevice(selectedDevice.id, data)} onDelete={removeSelected} />}
             {LOCAL_BETA_BUILD && selectedDevice && activeTopologyId && <EquipmentGovernanceInspector key={`eam-${activeTopologyId}-${selectedDevice.id}`} project={project} deviceId={selectedDevice.id} topologyId={activeTopologyId} canEdit={canWriteActiveTopology} onCommit={commitGovernance} registerGuard={registerGovernanceGuard} />}
-            {selectedLink && <LinkInspector key={`link-${selectedLink.id}`} link={selectedLink} devices={project.devices} canEdit={canWriteActiveTopology} onSave={(data) => updateLink(selectedLink.id, data)} onDelete={removeSelected} />}
+            {LOCAL_BETA_BUILD && selectedDevice && <ConnectedPorts deviceId={selectedDevice.id} devices={project.devices} links={project.links} onSelect={id => setSelection({ kind: "link", id })} />}
+            {selectedLink && <LinkInspector key={`link-${selectedLink.id}`} link={selectedLink} devices={project.devices} links={project.links} scope={readerScopeKey} canEdit={canWriteActiveTopology} onSave={(data) => updateLink(selectedLink.id, data)} onDelete={removeSelected} onClose={() => setSelection(undefined)} />}
             {!selectedDevice && !selectedLink && <div className="inspect-empty">點選畫布、設備清單或連線清單，即可在這裡編輯資料。</div>}
           </aside>
         </Panel>
@@ -1990,7 +1963,9 @@ function TopologyApp() {
 
       {showLinkForm && <Modal title="建立設備連線" onClose={() => setShowLinkForm(false)}>
         <form action={addLink} className="form-grid">
-          <LinkFields devices={project.devices} />
+          {LOCAL_BETA_BUILD
+            ? <LinkEndpointFields key={readerScopeKey} devices={project.devices} links={project.links} canEdit={canWriteActiveTopology} />
+            : <LinkFields devices={project.devices} />}
           <FormActions onCancel={() => setShowLinkForm(false)} />
         </form>
       </Modal>}
@@ -2265,11 +2240,18 @@ function DeviceInspector({ device, groups, canEdit, onSave, onDelete }: { device
   );
 }
 
-function LinkInspector({ link, devices, canEdit, onSave, onDelete }: { link: Link; devices: Device[]; canEdit: boolean; onSave: (data: FormData) => void; onDelete: () => void }) {
+function LinkInspector({ link, devices, links, scope, canEdit, onSave, onDelete, onClose }: { link: Link; devices: Device[]; links: Link[]; scope: string; canEdit: boolean; onSave: (data: FormData) => void; onDelete: () => void; onClose: () => void }) {
+  const [revision, setRevision] = useState(0);
+  const saveError = useTopologyStore(state => state.writeError);
   return (
     <form action={onSave} className="inspector-form">
+      {LOCAL_BETA_BUILD && <button type="button" className="secondary link-close" onClick={onClose}>關閉連線編輯</button>}
       <div className="inspect-link-icon">{link.kind === "wired" ? "--" : "~"}</div>
-      <LinkFields link={link} devices={devices} />
+      {LOCAL_BETA_BUILD
+        ? <LinkEndpointFields key={JSON.stringify([scope, link, revision, canEdit])} link={link} devices={devices} links={links} canEdit={canEdit} />
+        : <LinkFields link={link} devices={devices} />}
+      {canEdit && LOCAL_BETA_BUILD && <button type="button" className="secondary" onClick={() => setRevision(n => n + 1)}>放棄連線修改</button>}
+      {canEdit && LOCAL_BETA_BUILD && saveError && <small role="alert">{saveError}</small>}
       {canEdit ? (
         <div className="inspector-actions">
           <button type="button" className="danger" onClick={onDelete}>刪除連線</button>

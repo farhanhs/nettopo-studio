@@ -1,0 +1,45 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import {validateLink,occupiedPorts} from "../app/lib/link-endpoints.ts";
+import {buildImportPlan,projectToCsvFiles,materializeImportBundle,projectExportToJson} from "../app/lib/topology-transfer.ts";
+const fixture=JSON.parse(fs.readFileSync(new URL("./fixtures/qa-lnk-001/project.json",import.meta.url)));
+const tuple=l=>[l.from,l.fromPort??null,l.to,l.toPort??null,l.kind,l.vlan??null,l.speed??null];
+test("P03 non-mutating gate: both ports, identity, direction, occupancy and missing wireless ports",()=>{
+  const p=structuredClone(fixture), a=p.links[0], before=structuredClone(p);
+  assert.equal(validateLink(p,a,a.id),"");
+  assert.equal(validateLink(p,p.links[2],p.links[2].id),"");
+  const x={id:"qa-check",from:"qa-c",to:"qa-a",kind:"wired",fromPort:"new",toPort:"1"};
+  assert.equal(validateLink(p,x),"");
+  assert.match(validateLink(p,{...x,toPort:" 01 "}),/占用|使用/);
+  assert.match(validateLink(p,{...x,from:"qa-b",fromPort:" gi1/0/01 "}),/占用|使用/);
+  assert.match(validateLink(p,{id:"other",from:a.to,to:a.from,fromPort:" gi1/0/01 ",toPort:a.fromPort,kind:"wired"}),/反向重複/);
+  assert.match(validateLink(p,{...x,to:"missing"}),/不存在/);
+  assert.match(validateLink(p,{...x,to:x.from}),/不同設備/);
+  assert.match(validateLink(p,{...x,toPort:" "}),/需要填寫/);
+  assert.equal(occupiedPorts(p.links,"qa-b",a.id).has("gi1/0/01"),false);
+  assert.deepEqual(p,before);
+});
+test("P04 five real CSV texts preserve each endpoint; merge remaps device pairs together",()=>{
+  const files=projectToCsvFiles(fixture,{safe:false});
+  assert.deepEqual(Object.keys(files).sort(),["credentials.masked.csv","devices.csv","groups.csv","links.csv","missing-info.csv"]);
+  const plan=buildImportPlan(Object.entries(files).map(([name,text])=>({name,text})));
+  assert.equal(plan.canApply,true);
+  assert.deepEqual(plan.project.links.map(tuple),fixture.links.map(tuple));
+  const merged=materializeImportBundle(fixture,plan,"merge").project;
+  assert.deepEqual(merged.links.slice(0,3).map(tuple),fixture.links.map(tuple));
+  assert.deepEqual(merged.links.slice(3).map(tuple),fixture.links.map(l=>tuple({...l,from:l.from+"-import-2",to:l.to+"-import-2"})));
+});
+test("P04 full and safe preserve directed graph; only full carries governance",()=>{
+  const p=structuredClone(fixture);
+  p.devices[0].ip="192.0.2.197";
+  p.governance={governanceVersion:1,records:[{deviceId:"qa-a",recordKind:"individual",lifecycleStatus:"spare",custodianName:"QA_PRIVATE_CUSTODIAN"}],events:[]};
+  const full=JSON.parse(projectExportToJson(p,{safe:false}));
+  const safeText=projectExportToJson(p,{safe:true}), safe=JSON.parse(safeText);
+  assert.deepEqual(full.project.governance,p.governance);
+  assert.deepEqual(full.project.links.map(tuple),p.links.map(tuple));
+  assert.deepEqual(safe.project.links.map(tuple),p.links.map(tuple));
+  assert.equal(safe.project.governance,undefined);
+  assert.equal(safe.project.devices[0].ip,undefined);
+  assert.doesNotMatch(safeText,/QA_PRIVATE_CUSTODIAN|192\.0\.2\.197/);
+});
