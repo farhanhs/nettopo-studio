@@ -1,5 +1,21 @@
 # Engineer Ticket Register
 
+## 2026-12-27 公司內網同步｜[SYN-R0](../開發計畫/2026-12-27-company-sync.md)
+
+[D47](DECISION-LOG.md) 已核 [R2.1](contracts/COMPANY-SYNC-R2.1.md)，只放行 DEV_SYN_001 與 QA_SYN_001 本機 L1–L5，commit 前停下。
+
+| 順序 | Ticket | 狀態 | 成果 | 依賴 |
+|---|---|---|---|---|
+| SYN01 | [PM_SYN_001](active/PM_SYN_001.md) | DONE | 設計已核收，工程驗收另計 | D47 |
+| SYN02 | [DSG_SYN_001](active/DSG_SYN_001.md) | DONE | [正式修訂](contracts/COMPANY-SYNC-R2.1.md)＋[R2](contracts/COMPANY-SYNC-R2.md) | D45–47 |
+| SYN03 | [DEV_SYN_001](active/DEV_SYN_001.md) | QA_PASSED | [本機 L1–5，20/20](../開發計畫/2026-12-27-syn-001-checklist.md)，c38ed4d7，PRE-COMMIT 等使用者 | D47／R2.1 |
+| SYN04 | [DEV_SYN_002](active/DEV_SYN_002.md) | BLOCKED | 中央版本與條件寫入 | DEV_SYN_001 + 核准 schema、權限契約 |
+| SYN05 | [DEV_SYN_003](active/DEV_SYN_003.md) | BLOCKED | 選擇下載與手動同步 | DEV_SYN_001 + DEV_SYN_002 |
+| SYN06 | [DEV_SYN_004](active/DEV_SYN_004.md) | BLOCKED | 同步中心與衝突解決 | DEV_SYN_003 |
+| SYN07 | [DEV_SYN_005](active/DEV_SYN_005.md) | BLOCKED | 公司身分及站點授權整合 | DEV_SYN_002 + DEV_SYN_004 + 身分契約核准 |
+| SYN08 | [OPS_SYN_001](active/OPS_SYN_001.md) | BLOCKED | 內網隔離部署與回復演練 | DEV_SYN_005 + 獨立環境授權 |
+| SYN09 | [QA_SYN_001](active/QA_SYN_001.md) | BLOCKED | [本機 L1–5 QA_PASSED](../dev測試紀錄/qa-syn-001-2026-12-27.md)；R1 c38ed4d7，交 PM，commit 前停 | D47；全案需 DEV_SYN_001–005 + OPS_SYN_001 |
+
 - 更新日期：2026-09-04
 - 排序：Priority → Planned Order → Ticket ID
 - 狀態來源：目前工作樹、開發／測試紀錄與已確認產品方向

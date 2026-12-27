@@ -1,5 +1,9 @@
 # Branch 與跨組交接索引
 
+## 2026-12-27 [公司同步](../開發計畫/2026-12-27-company-sync.md)｜D47 僅本機模組
+
+治理在 root dustool d3f2a64；D47 限 DEV_SYN_001 與 QA_SYN_001 本機階段：.local/worktrees/doc-offline-import，codex/doc-offline-import 4efc477 + dirty，僅新增 app/lib/company-sync/*.ts、tests/{dev,qa}-syn-001*.mjs、自有隔離證據。保護 CVT-R3，不變更舊檔、工作樹、分支、工具包、4317 或人事線。codex/company-sync 仍屬提案；commit 前停。
+
 ## 2026-10-13 已驗收候選 commit／push
 
 使用者已 [核准](../dev開發紀錄/2026-10-13-pm-approved-checkpoint-push.md) NTM CORE／GEN／PLAN在checkpoint分支、Native B1與獨立治理在dustool分開提交推送。DEV與OPS核候選／相依／遠端後執行，root index先OPS後PM。不混Auth／其他未驗票、不跨分支整合；下列PRE-COMMIT為歷史停止點，僅此具名範圍解除。實際完成以commit／remote SHA證據為準。
